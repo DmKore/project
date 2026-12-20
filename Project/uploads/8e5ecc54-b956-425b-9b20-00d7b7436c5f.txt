@@ -1,0 +1,49 @@
+- Build Status
+- Introduction
+- Requirements
+- Install
+- Reporting issues
+- Submitting fixes
+- Copyright
+- Authors & Contributors
+- Links
+
+| master | 3.3.5 | cata_classic | 
+|---|---|---|
+| ![master Build Status](https://camo.githubusercontent.com/62f27e3874534b71ed26e9ee5e5193c12b6d26a56f054ad34265989216fc00f0/68747470733a2f2f636972636c6563692e636f6d2f67682f5472696e697479436f72652f5472696e697479436f72652f747265652f6d61737465722e7376673f7374796c653d736869656c64) | ![3.3.5 Build Status](https://camo.githubusercontent.com/9bdee02b50430e678046e3fe9837a9a16c2ba3dd525175d1ecaf7dc83c559cf5/68747470733a2f2f636972636c6563692e636f6d2f67682f5472696e697479436f72652f5472696e697479436f72652f747265652f332e332e352e7376673f7374796c653d736869656c64) | ![cata_classic Build Status](https://camo.githubusercontent.com/48ed9c13e8b53d524047a7f1087999763c56d5f58d197495dd4182c95ecc4cee/68747470733a2f2f636972636c6563692e636f6d2f67682f5472696e697479436f72652f5472696e697479436f72652f747265652f636174615f636c61737369632e7376673f7374796c653d736869656c64) | 
+| ![master Build status](https://camo.githubusercontent.com/f01374e1fb67943c46567a9e53d5f1bfc71fb3ba527ec4c7494ce7c74585f3be/68747470733a2f2f63692e6170707665796f722e636f6d2f6170692f70726f6a656374732f7374617475732f3534643075316678653530616438306f2f6272616e63682f6d61737465723f7376673d74727565) | ![Build status](https://camo.githubusercontent.com/f4430566bf70d464e582bc1ab3be94a9ebaf9e0fb179b629cb40f368f95da205/68747470733a2f2f63692e6170707665796f722e636f6d2f6170692f70726f6a656374732f7374617475732f3534643075316678653530616438306f2f6272616e63682f332e332e353f7376673d74727565) | ![Build status](https://camo.githubusercontent.com/01aacaa1952c9df682842cd7b9c38b1dedff365b02c60adc9dbf4d819dbefab9/68747470733a2f2f63692e6170707665796f722e636f6d2f6170692f70726f6a656374732f7374617475732f3534643075316678653530616438306f2f6272616e63682f636174615f636c61737369633f7376673d74727565) | 
+| ![master Windows Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/win-x64-build.yml/badge.svg?branch=master&event=push) | ![3.3.5 Windows Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/win-x64-build.yml/badge.svg?branch=3.3.5&event=push) | ![cata_classic GCC Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/gcc-build.yml/badge.svg?branch=cata_classic&event=push) | 
+| ![master Ubuntu Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/linux-build.yml/badge.svg?branch=master&event=push) | ![3.3.5 Ubuntu Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/linux-build.yml/badge.svg?branch=3.3.5&event=push) | ![cata_classic GCC Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/gcc-build.yml/badge.svg?branch=cata_classic&event=push) | 
+| ![master macOS arm64 Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/macos-arm-build.yml/badge.svg?branch=master&event=push) | ![3.3.5 macOS arm64 Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/macos-arm-build.yml/badge.svg?branch=3.3.5&event=push) | ![cata_classic macOS arm64 Build status](https://github.com/TrinityCore/TrinityCore/actions/workflows/macos-arm-build.yml/badge.svg?branch=cata_classic&event=push) | 
+| ![Coverity Scan Build Status](https://camo.githubusercontent.com/bc33a9dfb76b0bb842d26831b4f109adb6812ff36fd536c9e7cd086d2c4d73cf/68747470733a2f2f7363616e2e636f7665726974792e636f6d2f70726f6a656374732f3433352f62616467652e737667) | ![Coverity Scan Build Status](https://camo.githubusercontent.com/7a993891a2db093fff90b8f6ea1fb94fc32c60e310b1a9355effb83968527780/68747470733a2f2f7363616e2e636f7665726974792e636f6d2f70726f6a656374732f343635362f62616467652e737667) | 
+
+TrinityCore is a *MMORPG*  Framework based mostly in C++.
+
+It is derived from *MaNGOS* , the *Massive Network Game Object Server* , and is
+based on the code of that project with extensive changes over time to optimize,
+improve and cleanup the codebase at the same time as improving the in-game
+mechanics and functionality.
+
+It is completely open source; community involvement is highly encouraged.
+
+If you wish to contribute ideas or code, please visit our site linked below or make pull requests to our Github repository.
+
+For further information on the TrinityCore project, please visit our project website at TrinityCore.org.
+
+Software requirements are available in the wiki for Windows, Linux and macOS.
+
+Detailed installation guides are available in the wiki for Windows, Linux and macOS.
+
+Issues can be reported via the Github issue tracker.
+
+Please take the time to review existing issues before submitting your own to prevent duplicates.
+
+In addition, thoroughly read through the issue tracker guide to ensure your report contains the required information. Incorrect or poorly formed reports are wasteful and are subject to deletion.
+
+C++ fixes are submitted as pull requests via Github. For more information on how to properly submit a pull request, read the how-to: maintain a remote fork. For SQL only fixes, open a ticket; if a bug report exists for the bug, post on an existing ticket.
+
+License: GPL 2.0
+
+Read file COPYING.
+
+Read file AUTHORS.

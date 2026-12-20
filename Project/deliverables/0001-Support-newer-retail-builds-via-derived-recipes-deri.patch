@@ -1,0 +1,3224 @@
+From e3d1e8194d4413e4f56c28cc5f864eb14674243c Mon Sep 17 00:00:00 2001
+From: wow-patcher contributor <contributor@localhost>
+Date: Sun, 20 Dec 2026 03:06:06 +0000
+Subject: [PATCH] Support newer retail builds via derived recipes
+ (derive-recipe + launch --recipe-file)
+
+The verified recipe table ends at 12.1.5.70961; the current Midnight live
+build is 12.1.7.71423. Adding a verified recipe requires reverse engineering
+the exact client binary, which cannot be shipped without the binary itself.
+
+Instead, this adds a fail-closed derivation path operators can run on their
+own clients:
+
+- New cross-platform retail_recipe module: RecipeSpec, strict plain-text
+  recipe format (format 1), wildcard signature scanning, portable SHA-256
+  (sha2), and the builtin signature tables preserved byte-for-byte.
+- derive-recipe subcommand: reads Wow.exe (version resource, data-slot
+  anchors, identity hash), Wow_loader.dll (identity hash), and a dump-text
+  dump of the Arxan-decrypted .text. Locates all five code sites (resolver
+  via long signature or walkback from the stable cmp edx,7725530), measures
+  NGDP URL slot extents including the truncated 70961-style 48-byte slot,
+  and records concrete decrypted bytes as exact runtime signatures.
+  Ambiguity is a hard error; --set selects among candidates without
+  waiving signature checks. Split-sweep layouts are rejected.
+- launch --recipe-file: derived recipes pass the same validation chain as
+  builtin ones (version match, SHA-256 identity, PE layout, data anchors,
+  decrypted-code signatures) with an explicit unverified-recipe warning.
+- Retail runtime refactored onto shared RecipeSpec values; verified
+  per-build tables unchanged (split-sweep stub stays at the exact virtual
+  end of .text, entry-hold stubs at the page-aligned .rdata start).
+  Identity hashing switched from Win32 BCrypt to the shared sha2.
+- Tests: 30 new unit/integration tests incl. a synthetic multi-section PE
+  client fixture, ambiguity/override/anchor rejection, and Windows-gated
+  end-to-end derived-recipe dry run + identity rejection. Full suite green
+  on Linux (193) and on the Windows x64 target under Wine (194).
+- Docs: derive workflow in retail-runtime.md, howto-new-retail-build.md,
+  usage.md, README support table, CHANGELOG.
+---
+ AGENTS.md                          |   5 +
+ CHANGELOG.md                       |  34 ++
+ Cargo.lock                         |  76 ++-
+ Cargo.toml                         |   1 +
+ README.md                          |  15 +
+ docs/retail-runtime.md             |  48 +-
+ docs/src/howto-new-retail-build.md |  27 ++
+ docs/src/usage.md                  |  24 +-
+ src/cli.rs                         |  89 +++-
+ src/cmd/launch_strategy.rs         |   8 +-
+ src/cmd/retail/mod.rs              | 128 ++++--
+ src/cmd/retail/recipe.rs           | 119 +++--
+ src/cmd/retail/runtime.rs          | 121 ++---
+ src/lib.rs                         |   1 +
+ src/retail_recipe/derive.rs        | 622 +++++++++++++++++++++++++
+ src/retail_recipe/mod.rs           | 712 +++++++++++++++++++++++++++++
+ tests/common/mod.rs                | 213 +++++++++
+ tests/derive_recipe_cli.rs         | 384 ++++++++++++++++
+ 18 files changed, 2459 insertions(+), 168 deletions(-)
+ create mode 100644 src/retail_recipe/derive.rs
+ create mode 100644 src/retail_recipe/mod.rs
+ create mode 100644 tests/common/mod.rs
+ create mode 100644 tests/derive_recipe_cli.rs
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 7bfa9aa..3f80c98 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -95,6 +95,11 @@ src/
+   cert_bundle.rs  CertBundleConfig: signed bundle loading/validation
+   patch_group.rs  PatchGroup bitflags + --patches parsing
+   portal_domain.rs PortalDomain: BGS portal suffix validation
++  retail_recipe/
++    mod.rs        Cross-platform RecipeSpec, recipe file format, signature
++                  scanning, portable SHA-256, builtin signature tables
++    derive.rs     derive-recipe engine: locates code sites/data slots from
++                  Wow.exe + decrypted .text dump; fails closed on ambiguity
+   binary/
+     mod.rs        Pattern type (Vec<i16>), patch(), find_pattern(), traits
+     section.rs    PE/Mach-O section detection via goblin
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 4b73e73..8bdee77 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
++
++### Added
++
++- `derive-recipe` subcommand: derives a retail runtime recipe for newer 12.x+
++  builds (e.g. **12.1.7.71423**, the Midnight live build of 2026-12-10) from
++  the operator's own `Wow.exe`, `Wow_loader.dll`, and a `dump-text` dump of
++  the Arxan-decrypted `.text`. Cross-platform. Locates the five code sites by
++  signature templates (the resolver also via the stable file-ID 7725530
++  comparison), measures NGDP URL slot extents including the truncated
++  48-byte variant, and records concrete decrypted bytes as exact runtime
++  signatures. Ambiguity is a hard error; `--set name=0xRVA` selects among
++  candidates without waiving signature checks.
++- `launch --recipe-file FILE`: launches builds without a built-in verified
++  recipe using a derived recipe. The full fail-closed chain still applies
++  (version match, SHA-256 identity, PE layout, data anchors, decrypted-code
++  signatures); the launch prints an explicit unverified-recipe warning.
++- Plain-text recipe format (format 1) with a strict parser: unknown,
++  duplicate, or missing keys and malformed values are rejected.
++- Shared cross-platform `retail_recipe` module (library API): recipe specs,
++  signature scanning, derivation, and portable SHA-256.
++- Integration tests covering derivation from a synthetic multi-section PE
++  client, ambiguity rejection, overrides, truncated URL slots, and (on
++  Windows/Wine) a full derived-recipe dry run and identity rejection.
++
++### Changed
++
++- Retail runtime recipes are expanded into shared `RecipeSpec` values; the
++  verified per-build tables (addresses, entry-hold layouts, URL capacities,
++  signature styles) are preserved byte-for-byte.
++- Runtime identity hashing uses the portable `sha2` crate instead of Win32
++  BCrypt, sharing one implementation with derivation.
++- "No verified retail recipe" errors now point at the `derive-recipe` +
++  `launch --recipe-file` workflow.
++
+ ## [0.1.0] - 2026-11-19
+ 
+ ### Added
+diff --git a/Cargo.lock b/Cargo.lock
+index 0828293..f40020f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -73,6 +73,15 @@ version = "2.9.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6a65b545ab31d687cff52899d4890855fec459eb6afe0da6417b8a18da87aa29"
+ 
++[[package]]
++name = "block-buffer"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++dependencies = [
++ "generic-array",
++]
++
+ [[package]]
+ name = "bumpalo"
+ version = "3.19.0"
+@@ -159,6 +168,35 @@ version = "0.8.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+ 
++[[package]]
++name = "cpufeatures"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "crypto-common"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++dependencies = [
++ "generic-array",
++ "typenum",
++]
++
++[[package]]
++name = "digest"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++]
++
+ [[package]]
+ name = "errno"
+ version = "0.3.13"
+@@ -175,6 +213,16 @@ version = "2.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
+ 
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.3.3"
+@@ -329,7 +377,7 @@ dependencies = [
+  "errno",
+  "libc",
+  "linux-raw-sys",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -358,6 +406,17 @@ dependencies = [
+  "syn",
+ ]
+ 
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
+ [[package]]
+ name = "shlex"
+ version = "1.3.0"
+@@ -391,9 +450,15 @@ dependencies = [
+  "getrandom",
+  "once_cell",
+  "rustix",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.18"
+@@ -406,6 +471,12 @@ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+ 
++[[package]]
++name = "version_check"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
++
+ [[package]]
+ name = "wasi"
+ version = "0.14.2+wasi-0.2.4"
+@@ -639,6 +710,7 @@ dependencies = [
+  "clap",
+  "goblin",
+  "hex",
++ "sha2",
+  "tempfile",
+  "windows-sys 0.61.2",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index 9225995..4ae61e6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,6 +15,7 @@ categories = ["command-line-utilities", "game-development"]
+ hex = "0.4.3"
+ goblin = "0.10.5"  # PE/Mach-O/ELF parsing for version extraction and code signing
+ bitflags = "2.9.0"
++sha2 = "0.10.9"  # Portable SHA-256 for recipe derivation and runtime identity checks
+ 
+ # Optional: Command-line interface (only needed for CLI binary)
+ clap = { version = "4.6.1", features = [
+diff --git a/README.md b/README.md
+index c84bd12..ac6f738 100644
+--- a/README.md
++++ b/README.md
+@@ -55,6 +55,7 @@ The patcher supports the following WoW client lines:
+ | 3.4.x through 3.4.4   | Wrath of the Lich King, 2008 | Verified |
+ | 4.4.x through 4.4.2   | Cataclysm, 2010              | Verified |
+ | Retail 12.x (2024 to 2026) | Retail (current) | Verified (12.0.7.68887, 12.1.0.69587, 12.1.5.70961, runtime `launch`) |
++| Retail 12.1.7+ (e.g. 71423, Midnight live) | Retail (current) | Derivable: `derive-recipe` + `launch --recipe-file` (unverified until a live launch succeeds) |
+ 
+ Build numbers are the values reported by the client at its login screen and
+ catalogued at [warcraft.wiki.gg][public-builds].
+@@ -63,6 +64,9 @@ catalogued at [warcraft.wiki.gg][public-builds].
+ 
+ - Static on-disk patching for Windows (PE), macOS (Mach-O), and Linux (ELF)
+ - Runtime patching via the `launch` subcommand (Windows x64, or Linux + Wine)
++- `derive-recipe` subcommand: derive a runtime recipe for newer retail builds
++  (e.g. 12.1.7.71423) from your own client and a `dump-text` dump; launch it
++  with `launch --recipe-file` under the same fail-closed validation
+ - `dump-text` and `dump-sections` subcommands for recovering Arxan-decrypted
+   sections from a running client
+ - Selectable patch groups via `--patches`
+@@ -91,6 +95,13 @@ cargo build --release
+ The [runtime `launch` command](docs/retail-runtime.md) selects its strategy from
+ the file version. Retail 12.x and later use the new strategy; its verified
+ Windows x64 recipes cover **12.0.7.68887**, **12.1.0.69587** and **12.1.5.70961**.
++Newer builds such as **12.1.7.71423** (Midnight live) can use a derived recipe:
++
++```
++wow-patcher dump-text -l Wow.exe -o text.bin
++wow-patcher derive-recipe -l Wow.exe --text-dump text.bin --recipe-output recipe.txt
++wow-patcher launch -l Wow.exe --server-cert server.pem --recipe-file recipe.txt --portal-suffix "" -v
++```
+ 
+ Run `wow-patcher --help` to see all options. The most common invocations:
+ 
+@@ -119,6 +130,10 @@ wow-patcher --dry-run -l ./Wow.exe
+   running client (Windows/Wine).
+ - `wow-patcher dump-sections` - Dump one or more PE sections (`.text`,
+   `.data`, `.rdata`, `.pdata`) from a running client.
++- `wow-patcher derive-recipe` - Derive a retail recipe for a new 12.x+ build
++  from the on-disk `Wow.exe`, its `Wow_loader.dll`, and a decrypted `.text`
++  dump (cross-platform; the dump comes from Windows/Wine). The recipe is
++  unverified until a live `launch --recipe-file` succeeds.
+ 
+ <details>
+ <summary>Platform-specific paths</summary>
+diff --git a/docs/retail-runtime.md b/docs/retail-runtime.md
+index 3eaec21..bfc02ab 100644
+--- a/docs/retail-runtime.md
++++ b/docs/retail-runtime.md
+@@ -6,7 +6,7 @@ of a build-specific patch recipe are separate checks:
+ 
+ | File version | Selected strategy |
+ | --- | --- |
+-| 12.x and later major versions | New retail strategy; verified recipes for **12.0.7.68887**, **12.1.0.69587** and **12.1.5.70961** |
++| 12.x and later major versions | New retail strategy; verified recipes for **12.0.7.68887**, **12.1.0.69587** and **12.1.5.70961**; newer builds (e.g. **12.1.7.71423**) via a derived recipe and `--recipe-file` |
+ | 1.13.x, 1.14.x | Existing runtime strategy |
+ | 2.5.0–2.5.4, 3.4.0–3.4.4, 4.4.0–4.4.2 | Existing runtime strategy |
+ | 9.x, 10.x | Existing runtime strategy |
+@@ -24,6 +24,52 @@ any process is created; modified or mismatched inputs are rejected. The client f
+ select a strategy; Classic's version text takes precedence over fixed engine
+ version fields, and build numbers retain all 32 bits.
+ 
++## Derived recipes for newer builds
++
++Builds newer than the verified table (for example **12.1.7.71423**, the
++Midnight live build of 2026-12-10) can be launched with a recipe derived from
++a client you own. Derivation never guesses: every code site and data slot
++must match its known signature or anchor unambiguously, and any ambiguity is
++a hard error with guidance.
++
++The workflow has three steps. Step 1 requires Windows x64 (native or Wine)
++because Arxan only decrypts `.text` in a live process; steps 2 and 3 run on
++any host for derivation, while the launch itself again needs Windows x64.
++
++```powershell
++# 1. Dump the decrypted .text from your installed client (Windows or Wine).
++wow-patcher dump-text -l C:\Games\WoW\_retail_\Wow.exe -o text.bin
++
++# 2. Derive the recipe (runs on any host; Wow_loader.dll must sit beside Wow.exe).
++wow-patcher derive-recipe -l C:\Games\WoW\_retail_\Wow.exe `
++  --text-dump text.bin --recipe-output recipe-71423.txt
++
++# 3. Validate, then launch with the derived recipe.
++wow-patcher launch -l C:\Games\WoW\_retail_\Wow.exe `
++  --server-cert C:\certificates\server.pem --recipe-file recipe-71423.txt `
++  --portal-suffix "" --dry-run -v
++wow-patcher launch -l C:\Games\WoW\_retail_\Wow.exe `
++  --server-cert C:\certificates\server.pem --recipe-file recipe-71423.txt `
++  --portal-suffix "" -v
++```
++
++A derived recipe is **unverified**: no maintainer has validated it on real
++hardware. It passes through the same fail-closed chain as a built-in recipe —
++version match, executable/loader SHA-256 identity, PE layout, original data
++anchors, and decrypted-code signatures checked twice before any code write —
++and the launch prints a warning that it is in use. The recipe pins the exact
++bytes of your executable; any client update invalidates it and derivation
++must be repeated.
++
++Derivation assumes the entry-hold sweep layout used by every verified build
++since 12.1.0 (`.rdata` begins at the page-aligned end of `.text`). Images with
++a different layout are rejected with a pointer to the manual reverse
++engineering guide. If a signature matches several locations, pick the
++verified one with `--set name=0xRVA` (for example `--set gate=0x38F37B3`);
++overrides select among candidates but never waive the signature checks.
++See `docs/src/howto-new-retail-build.md` for the underlying site definitions
++and the manual fallback.
++
+ The older ranges retain their existing patch implementation and its validation
+ limits. They are not new claims of successful login for every build. In
+ particular, `--legacy-cert-mode` is rejected on 1.13.x. Retail-only options are
+diff --git a/docs/src/howto-new-retail-build.md b/docs/src/howto-new-retail-build.md
+index eb852ce..e5c46fc 100644
+--- a/docs/src/howto-new-retail-build.md
++++ b/docs/src/howto-new-retail-build.md
+@@ -2,6 +2,33 @@
+ 
+ This guide describes the steps needed to add a verified recipe for a new WoW 12.x or later client build (including World of Warcraft: Forever / Classic Beta). The process requires reverse engineering the target binary on Windows x64.
+ 
++## Fast path: derive-recipe (automated)
++
++For entry-hold builds (12.1.0 and newer, e.g. **12.1.7.71423**), steps 1–6
++below are automated by the `derive-recipe` subcommand. It needs the on-disk
++`Wow.exe`, its `Wow_loader.dll`, and a decrypted `.text` dump:
++
++```powershell
++wow-patcher dump-text -l Wow.exe -o text.bin
++wow-patcher derive-recipe -l Wow.exe --text-dump text.bin --recipe-output recipe.txt
++wow-patcher launch -l Wow.exe --server-cert server.pem --recipe-file recipe.txt --dry-run -v
++```
++
++The command computes both SHA-256 identities, reads the PE layout, locates
++the five code sites by their signature templates (the resolver additionally
++by walking back from the stable `cmp edx, 7725530` file-ID comparison),
++measures the NGDP URL slot extents (including the truncated 48-byte variant
++introduced in 70961), and records the concrete decrypted bytes at every site
++as exact runtime signatures. Any ambiguity is a hard error listing the
++candidate RVAs; select the verified one with `--set name=0xRVA`. Overrides
++never waive signature checks.
++
++A derived recipe is **unverified** until a live launch succeeds (step 8).
++To contribute it upstream as a built-in verified recipe, perform the live
++validation below and submit the recipe file with the measured startup times
++and hashes. The manual steps remain the reference for what the automation
++does, and the fallback for split-sweep or otherwise unusual layouts.
++
+ ## Prerequisites
+ 
+ - A working Windows x64 environment (native or Wine)
+diff --git a/docs/src/usage.md b/docs/src/usage.md
+index 967e608..6879776 100644
+--- a/docs/src/usage.md
++++ b/docs/src/usage.md
+@@ -65,6 +65,10 @@ See [retail-runtime.md](../retail-runtime.md) for details.
+ # Retail 12.x
+ wow-patcher launch -l /path/to/Wow.exe --server-cert /path/to/server.pem
+ 
++# Newer retail builds (e.g. 12.1.7.71423) with a derived recipe
++wow-patcher launch -l /path/to/Wow.exe --server-cert /path/to/server.pem \
++  --recipe-file recipe-71423.txt
++
+ # Older strategy (1.13.x, 1.14.x, 2.5.x, 3.4.x, 4.4.x, 9.x, 10.x)
+ wow-patcher launch -l /path/to/WowClassic.exe
+ ```
+@@ -77,12 +81,30 @@ static patcher for portal, Ed25519, and NGDP rewrites.
+ 
+ Dump the Arxan-decrypted `.text` section from a running client
+ (Windows/Wine). The dump can be loaded into a disassembler to replace the
+-encrypted `.text` section.
++encrypted `.text` section, or fed to `derive-recipe`.
+ 
+ ```bash
+ wow-patcher dump-text -l /path/to/Wow.exe -o text_dump.bin
+ ```
+ 
++### `derive-recipe`
++
++Derive a retail runtime recipe for a newer 12.x+ build (e.g. 12.1.7.71423)
++from a client you own. Runs on any host; the decrypted `.text` dump must be
++produced on Windows/Wine with `dump-text`, and `Wow_loader.dll` must sit
++beside the executable (or be passed with `--loader`).
++
++```bash
++wow-patcher derive-recipe -l /path/to/Wow.exe \
++  --text-dump text_dump.bin --recipe-output recipe-71423.txt
++```
++
++Every code site and data slot must match its signature unambiguously.
++Ambiguous matches are listed and can be selected with `--set name=0xRVA`
++(signatures are still enforced). The resulting recipe is **unverified**
++until a live `launch --recipe-file` succeeds; see
++[retail-runtime.md](../retail-runtime.md).
++
+ ### `dump-sections`
+ 
+ Dump one or more PE sections from a running client. Useful for recovering
+diff --git a/src/cli.rs b/src/cli.rs
+index 6a77a72..b607e25 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -205,10 +205,38 @@ pub enum Commands {
+         post_decrypt_wait: u64,
+     },
+ 
++    /// Derive a retail recipe for a new 12.x+ build from a client you own.
++    ///
++    /// Reads the on-disk Wow.exe (version, data slots, identity hash), its
++    /// Wow_loader.dll, and a raw dump of the Arxan-decrypted .text section
++    /// produced by dump-text on Windows or Wine. Every code site and data
++    /// slot must match its signature unambiguously; anything else is a hard
++    /// error. The resulting recipe is UNVERIFIED until a live
++    /// `launch --recipe-file` succeeds. This command itself runs on any host.
++    DeriveRecipe {
++        /// Raw decrypted .text dump produced by dump-text
++        #[arg(long = "text-dump", value_name = "FILE")]
++        text_dump: PathBuf,
++
++        /// Wow_loader.dll (default: beside the executable)
++        #[arg(long, value_name = "FILE")]
++        loader: Option<PathBuf>,
++
++        /// Write the recipe to this file (default: stdout, report on stderr)
++        #[arg(long = "recipe-output", value_name = "FILE")]
++        recipe_output: Option<PathBuf>,
++
++        /// Manual RVA selection for ambiguous sites/slots, e.g.
++        /// --set resolver=0x38FD4E0 (repeatable; signatures still enforced)
++        #[arg(long = "set", value_name = "NAME=RVA")]
++        set: Vec<String>,
++    },
++
+     /// Launch with a runtime strategy selected from the executable's file version.
+     ///
+     /// Retail 12.x and later use the new strategy; verified recipes cover
+     /// 12.0.7.68887, 12.1.0.69587 and 12.1.5.70961, requiring --server-cert and Windows x64.
++    /// Newer builds (e.g. 12.1.7.71423) can use a derived recipe via --recipe-file.
+     /// Documented older version families use the existing runtime strategy.
+     Launch {
+         /// Seconds to wait for decryption in the older strategy (0 = auto-detect).
+@@ -234,6 +262,12 @@ pub enum Commands {
+         /// Retail timeout per startup phase in seconds (default: 30).
+         #[arg(long, value_parser = clap::value_parser!(u64).range(3..=300))]
+         timeout: Option<u64>,
++
++        /// Derived recipe file for builds without a built-in verified recipe
++        /// (see derive-recipe). Identity hashes, layout checks and decrypted
++        /// code signatures are still enforced before any patch is written.
++        #[arg(long = "recipe-file", value_name = "FILE")]
++        recipe_file: Option<PathBuf>,
+     },
+ }
+ 
+@@ -315,6 +349,51 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+                 Err("dump-sections requires Windows (or Wine). Cross-compile with: cargo build --target x86_64-pc-windows-gnu".into())
+             }
+         }
++        Some(Commands::DeriveRecipe {
++            text_dump,
++            loader,
++            recipe_output,
++            set,
++        }) => {
++            let location = cli
++                .location
++                .unwrap_or_else(crate::platform::find_warcraft_client_executable);
++            if location.is_empty() {
++                return Err("No WoW executable specified. Use -l flag to specify the path.".into());
++            }
++            let mut overrides = std::collections::BTreeMap::new();
++            for entry in &set {
++                let (name, value) = entry
++                    .split_once('=')
++                    .ok_or_else(|| format!("Bad --set entry '{entry}': expected 'name=0xRVA'"))?;
++                let name = name.trim().to_string();
++                let rva = crate::retail_recipe::parse_usize(value.trim())?;
++                if overrides.insert(name.clone(), rva).is_some() {
++                    return Err(format!("Duplicate --set entry for '{name}'").into());
++                }
++            }
++            let spec = crate::retail_recipe::derive::derive(
++                &crate::retail_recipe::derive::DeriveOptions {
++                    executable: location.into(),
++                    text_dump,
++                    loader,
++                    overrides,
++                },
++            )?;
++            let report = crate::retail_recipe::derive::report(&spec);
++            match recipe_output {
++                Some(path) => {
++                    std::fs::write(&path, spec.serialize())?;
++                    print!("{report}");
++                    println!("Recipe written to {}", path.display());
++                }
++                None => {
++                    eprint!("{report}");
++                    print!("{}", spec.serialize());
++                }
++            }
++            Ok(())
++        }
+         Some(Commands::Launch {
+             wait,
+             legacy_cert_mode,
+@@ -322,6 +401,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+             portal_suffix,
+             config,
+             timeout,
++            recipe_file,
+         }) => {
+             use crate::cmd::launch_strategy::{
+                 LaunchStrategy, select_strategy, validate_retail_recipe,
+@@ -342,7 +422,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+ 
+             match strategy {
+                 LaunchStrategy::Retail => {
+-                    validate_retail_recipe(version)?;
++                    if recipe_file.is_none() {
++                        validate_retail_recipe(version)?;
++                    }
+                     if legacy_cert_mode
+                         || wait != 0
+                         || cli.rsa_file.is_some()
+@@ -364,8 +446,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+                         || portal_suffix.is_some()
+                         || config.is_some()
+                         || timeout.is_some()
++                        || recipe_file.is_some()
+                     {
+-                        return Err("--server-cert, --portal-suffix, --config and --timeout require the retail strategy".into());
++                        return Err("--server-cert, --portal-suffix, --config, --timeout and --recipe-file require the retail strategy".into());
+                     }
+                     if legacy_cert_mode && (version.major, version.minor) == (1, 13) {
+                         return Err(
+@@ -413,10 +496,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+                             timeout: std::time::Duration::from_secs(timeout.unwrap_or(30)),
+                             dry_run: cli.dry_run,
+                             verbose: cli.verbose,
++                            recipe_file,
+                         })
+                     }
+                     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                     {
++                        let _ = recipe_file;
+                         Err("The retail strategy requires a Windows x64 patcher executable".into())
+                     }
+                 }
+diff --git a/src/cmd/launch_strategy.rs b/src/cmd/launch_strategy.rs
+index b24171e..450364b 100644
+--- a/src/cmd/launch_strategy.rs
++++ b/src/cmd/launch_strategy.rs
+@@ -33,7 +33,9 @@ pub(crate) fn select_strategy(version: Version) -> Result<LaunchStrategy, String
+     Err(format!(
+         "No launch strategy for {version}. Supported families: 1.13.x, 1.14.x, \
+          2.5.0-2.5.4, 3.4.0-3.4.4, 4.4.0-4.4.2, 9.x, 10.x; \
+-         retail recipes exist for 12.0.7.68887, 12.1.0.69587 and 12.1.5.70961. No process started."
++         retail recipes exist for 12.0.7.68887, 12.1.0.69587 and 12.1.5.70961, \
++         and newer 12.x+ builds can use derive-recipe with launch --recipe-file. \
++         No process started."
+     ))
+ }
+ 
+@@ -58,7 +60,9 @@ pub(crate) fn validate_retail_recipe(version: Version) -> Result<(), String> {
+     } else {
+         Err(format!(
+             "No verified retail recipe for {version}; available recipes require exactly \
+-             12.0.7.68887, 12.1.0.69587 or 12.1.5.70961. No process started."
++             12.0.7.68887, 12.1.0.69587 or 12.1.5.70961. For newer builds, derive a recipe \
++             from your own client (wow-patcher derive-recipe) and pass it via \
++             launch --recipe-file. No process started."
+         ))
+     }
+ }
+diff --git a/src/cmd/retail/mod.rs b/src/cmd/retail/mod.rs
+index e53f356..988e061 100644
+--- a/src/cmd/retail/mod.rs
++++ b/src/cmd/retail/mod.rs
+@@ -2,6 +2,11 @@
+ //!
+ //! Encrypted code is validated in memory before any certificate patch is written.
+ //! The static patcher is independent of this launch strategy.
++//!
++//! Recipes come either from the built-in verified table or from a derived
++//! recipe file (`launch --recipe-file`). Both go through the same fail-closed
++//! chain: version match, SHA-256 identity, PE layout, data-slot anchors, and
++//! decrypted-code signatures before any code write.
+ 
+ mod process;
+ mod recipe;
+@@ -11,6 +16,7 @@ use std::{fs, path::PathBuf, time::Duration};
+ 
+ use crate::cmd::launch_strategy::validate_retail_recipe;
+ use crate::platform::extract_version;
++use crate::retail_recipe::{RecipeSpec, Sweep};
+ use recipe::{Recipe, verify_identity};
+ 
+ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+@@ -25,6 +31,8 @@ pub(crate) struct Options {
+     pub timeout: Duration,
+     pub dry_run: bool,
+     pub verbose: bool,
++    /// Derived recipe file for builds without a built-in verified recipe.
++    pub recipe_file: Option<PathBuf>,
+ }
+ 
+ struct DataPatch {
+@@ -39,11 +47,11 @@ struct Plan {
+     certificate: PathBuf,
+     entry_rva: usize,
+     data: Vec<DataPatch>,
+-    recipe: &'static Recipe,
++    recipe: RecipeSpec,
+     entry_original: Vec<u8>,
+ }
+ 
+-const TEXT_START: usize = 0x1000;
++const TEXT_START: usize = crate::retail_recipe::TEXT_START;
+ const PROLOGUE: &[u8] = &[
+     0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xf9,
+ ];
+@@ -75,11 +83,37 @@ fn client_path(path: &std::path::Path) -> Result<PathBuf> {
+     })
+ }
+ 
++/// Select the recipe: a derived file (validated against the client's reported
++/// version) or the built-in verified table.
++fn select_recipe(
++    version: crate::platform::Version,
++    recipe_file: Option<&PathBuf>,
++) -> Result<RecipeSpec> {
++    match recipe_file {
++        Some(path) => {
++            let text = fs::read_to_string(path)
++                .map_err(|e| format!("Cannot read recipe file {}: {e}", path.display()))?;
++            let spec = RecipeSpec::parse(&text)?;
++            if spec.version != version {
++                return Err(format!(
++                    "Recipe file targets {} but the executable reports {version}; no process started",
++                    spec.version
++                )
++                .into());
++            }
++            Ok(spec)
++        }
++        None => {
++            validate_retail_recipe(version)?;
++            Ok(Recipe::from_version(version)?.spec())
++        }
++    }
++}
++
+ fn prepare(opts: &Options) -> Result<Plan> {
+     let version =
+         extract_version(&opts.executable).ok_or("Cannot read the executable's file version")?;
+-    validate_retail_recipe(version)?;
+-    let recipe = Recipe::from_version(version)?;
++    let recipe = select_recipe(version, opts.recipe_file.as_ref())?;
+     let executable = client_path(&opts.executable)?;
+     let folder = executable.parent().ok_or("Missing executable directory")?;
+     if !folder.join("Wow_loader.dll").is_file() {
+@@ -112,10 +146,10 @@ fn prepare(opts: &Options) -> Result<Plan> {
+         return Err("Ed25519 key must contain 32 bytes".into());
+     }
+     let bytes = fs::read(&executable)?;
+-    verify_identity(&bytes, recipe.image_hash, "executable")?;
++    verify_identity(&bytes, &recipe.image_hash, "executable")?;
+     verify_identity(
+         &fs::read(folder.join("Wow_loader.dll"))?,
+-        recipe.loader_hash,
++        &recipe.loader_hash,
+         "loader",
+     )?;
+     let pe = goblin::pe::PE::parse(&bytes)?;
+@@ -131,20 +165,20 @@ fn prepare(opts: &Options) -> Result<Plan> {
+     {
+         return Err(format!("Unexpected .text layout for {}", recipe.version).into());
+     }
+-    let entry_original = if recipe.holds_entry() {
++    let entry_original = if let Sweep::EntryHold {
++        entry_rva,
++        rdata_size,
++        stub_rva,
++    } = recipe.sweep
++    {
+         let rdata = pe
+             .sections
+             .iter()
+             .find(|s| s.name().ok() == Some(".rdata"))
+             .ok_or("Missing .rdata section")?;
+-        let (entry_rva, rdata_size) = match recipe.version.build {
+-            69587 => (0x1d9e10, 0xb5081c),
+-            70961 => (0x1da9d0, 0xc1f6f2),
+-            _ => return Err("Missing entry-hold layout for retail recipe".into()),
+-        };
+         if pe.entry as usize != entry_rva
+-            || rdata.virtual_address as usize != recipe.stub_rva()
+-            || rdata.virtual_size != rdata_size
++            || rdata.virtual_address as usize != stub_rva
++            || rdata.virtual_size as usize != rdata_size
+         {
+             return Err(format!("Unexpected startup layout for {}", recipe.version).into());
+         }
+@@ -189,38 +223,24 @@ fn prepare(opts: &Options) -> Result<Plan> {
+     add(
+         "Ed25519 public key",
+         recipe.ed25519,
+-        &[0x15, 0xd6, 0x18, 0xbd, 0x7d, 0xb5, 0x77, 0xbd],
++        crate::retail_recipe::ED25519_ANCHOR,
+         opts.ed25519.clone(),
+     )?;
+     if let Some(suffix) = &opts.portal_suffix {
+         add(
+             "Portal suffix",
+             recipe.portal,
+-            b".actual.battle.net\0",
++            crate::retail_recipe::PORTAL_ANCHOR,
+             padded_string(suffix, 19)?,
+         )?;
+     }
+     if let Some(url) = &opts.version_url {
+-        for (rva, original) in [
+-            (
+-                recipe.urls[0],
+-                "https://cn.version.battlenet.com.cn/v2/products/%s/%s",
+-            ),
+-            (
+-                recipe.urls[1],
+-                "https://%s.version.battle.net/v2/products/%s/%s",
+-            ),
+-        ] {
+-            let (anchor, capacity) = if recipe.version.build == 70961 && rva == recipe.urls[0] {
+-                (&original[..48], 48)
+-            } else {
+-                (original, original.len() + 1)
+-            };
++        for (index, slot) in recipe.urls.iter().enumerate() {
+             add(
+                 "Version URL",
+-                rva,
+-                anchor.as_bytes(),
+-                padded_string(url, capacity)?,
++                slot.rva,
++                slot.anchor(index),
++                padded_string(url, slot.capacity)?,
+             )?;
+         }
+     }
+@@ -236,6 +256,13 @@ fn prepare(opts: &Options) -> Result<Plan> {
+ 
+ pub(crate) fn run(opts: Options) -> Result<()> {
+     let plan = prepare(&opts)?;
++    if opts.recipe_file.is_some() {
++        println!(
++            "WARNING: using a derived recipe for {}. It is unverified until this launch \
++             succeeds; identity hashes and code signatures are still enforced.",
++            plan.recipe.version
++        );
++    }
+     println!("Retail runtime recipe: {}", plan.recipe.version);
+     for patch in &plan.data {
+         println!(
+@@ -287,7 +314,7 @@ fn read_stub(start: usize, end: usize) -> Vec<u8> {
+     code
+ }
+ 
+-fn sweep_ranges(recipe: &Recipe) -> Vec<(usize, usize)> {
++fn sweep_ranges(recipe: &RecipeSpec) -> Vec<(usize, usize)> {
+     if recipe.holds_entry() {
+         return vec![(TEXT_START, TEXT_START + recipe.text_size)];
+     }
+@@ -384,8 +411,8 @@ mod tests {
+ 
+     #[test]
+     fn sweep_excludes_exactly_100_pages_and_covers_patch_targets() {
+-        let recipe = &recipe::RECIPES[0];
+-        let ranges = sweep_ranges(recipe);
++        let recipe = recipe::RECIPES[0].spec();
++        let ranges = sweep_ranges(&recipe);
+         let pages: usize = ranges
+             .iter()
+             .map(|(start, end)| (end - start).div_ceil(0x1000))
+@@ -395,13 +422,7 @@ mod tests {
+         for pair in ranges.windows(2) {
+             assert!(pair[0].1 < pair[1].0);
+         }
+-        for site in [
+-            recipe.resolver,
+-            recipe.gate,
+-            recipe.helper,
+-            recipe.result_bl,
+-            recipe.result_edi,
+-        ] {
++        for site in recipe.sites {
+             assert!(
+                 ranges
+                     .iter()
+@@ -412,8 +433,8 @@ mod tests {
+ 
+     #[test]
+     fn newer_sweep_reads_every_text_page_from_separate_storage() {
+-        let recipe = &recipe::RECIPES[1];
+-        assert_eq!(sweep_ranges(recipe), vec![(0x1000, 0x3784b4c)]);
++        let recipe = recipe::RECIPES[1].spec();
++        assert_eq!(sweep_ranges(&recipe), vec![(0x1000, 0x3784b4c)]);
+         assert!(recipe.stub_rva() >= TEXT_START + recipe.text_size);
+     }
+ 
+@@ -451,4 +472,19 @@ mod tests {
+         );
+         assert_eq!(code[18], 0xc3);
+     }
++
++    #[test]
++    fn derived_recipe_files_must_target_the_reported_version() {
++        let dir = tempfile::TempDir::new().unwrap();
++        let mut spec = recipe::RECIPES[1].spec();
++        spec.version = crate::platform::Version::new(12, 1, 7, 71423);
++        let path = dir.path().join("recipe.txt");
++        fs::write(&path, spec.serialize()).unwrap();
++        let err =
++            select_recipe(crate::platform::Version::new(12, 1, 5, 70961), Some(&path)).unwrap_err();
++        assert!(err.to_string().contains("no process started"));
++        let matched = select_recipe(spec.version, Some(&path)).unwrap();
++        assert_eq!(matched, spec);
++        assert!(select_recipe(spec.version, None).is_err());
++    }
+ }
+diff --git a/src/cmd/retail/recipe.rs b/src/cmd/retail/recipe.rs
+index d792863..ac3fe24 100644
+--- a/src/cmd/retail/recipe.rs
++++ b/src/cmd/retail/recipe.rs
+@@ -1,5 +1,6 @@
+ use super::Result;
+ use crate::platform::Version;
++use crate::retail_recipe::{RecipeSpec, Sweep, UrlSlot, builtin_signatures, sha256_hex};
+ 
+ pub(super) struct Recipe {
+     pub version: Version,
+@@ -95,44 +96,69 @@ impl Recipe {
+             _ => super::TEXT_START + self.text_size,
+         }
+     }
+-}
+ 
+-fn sha256(bytes: &[u8]) -> Result<String> {
+-    use windows_sys::Win32::Security::Cryptography::{
+-        BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider, BCryptHash,
+-        BCryptOpenAlgorithmProvider,
+-    };
+-    let size = u32::try_from(bytes.len())?;
+-    let mut algorithm = std::ptr::null_mut();
+-    let status = unsafe {
+-        BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
+-    };
+-    if status < 0 {
+-        return Err(format!("Opening SHA-256 provider failed: 0x{status:08X}").into());
+-    }
+-    let mut hash = [0; 32];
+-    let status = unsafe {
+-        BCryptHash(
+-            algorithm,
+-            std::ptr::null(),
+-            0,
+-            bytes.as_ptr(),
+-            size,
+-            hash.as_mut_ptr(),
+-            32,
+-        )
+-    };
+-    unsafe {
+-        BCryptCloseAlgorithmProvider(algorithm, 0);
+-    }
+-    if status < 0 {
+-        return Err(format!("SHA-256 failed: 0x{status:08X}").into());
++    /// Expand into the shared recipe specification consumed by the runtime.
++    /// Values reproduce the verified per-build tables exactly.
++    pub fn spec(&self) -> RecipeSpec {
++        let sweep = if self.holds_entry() {
++            let (entry_rva, rdata_size) = match self.version.build {
++                69587 => (0x1d9e10, 0xb5081c),
++                70961 => (0x1da9d0, 0xc1f6f2),
++                _ => unreachable!("holds_entry covers exactly these builds"),
++            };
++            Sweep::EntryHold {
++                entry_rva,
++                rdata_size,
++                stub_rva: self.stub_rva(),
++            }
++        } else {
++            Sweep::Split
++        };
++        // The 70961 first URL slot lost its `%s/%s` tail and NUL (48 bytes);
++        // the other verified builds keep the full 53-byte template plus NUL.
++        let url0 = if self.version.build == 70961 {
++            UrlSlot {
++                rva: self.urls[0],
++                anchor_len: 48,
++                capacity: 48,
++            }
++        } else {
++            UrlSlot {
++                rva: self.urls[0],
++                anchor_len: 53,
++                capacity: 54,
++            }
++        };
++        RecipeSpec {
++            version: self.version,
++            text_size: self.text_size,
++            sites: [
++                self.resolver,
++                self.gate,
++                self.helper,
++                self.result_bl,
++                self.result_edi,
++            ],
++            signatures: builtin_signatures(self.version, sweep),
++            ed25519: self.ed25519,
++            portal: self.portal,
++            urls: [
++                url0,
++                UrlSlot {
++                    rva: self.urls[1],
++                    anchor_len: 47,
++                    capacity: 48,
++                },
++            ],
++            image_hash: self.image_hash.to_string(),
++            loader_hash: self.loader_hash.to_string(),
++            sweep,
++        }
+     }
+-    Ok(hex::encode_upper(hash))
+ }
+ 
+ pub(super) fn verify_identity(bytes: &[u8], expected: &str, name: &str) -> Result<()> {
+-    if sha256(bytes)? != expected {
++    if sha256_hex(bytes) != expected {
+         return Err(format!("Unverified {name}: SHA-256 does not match the selected retail recipe; no process started").into());
+     }
+     Ok(())
+@@ -160,4 +186,31 @@ mod tests {
+         }
+         assert!(Recipe::from_version(Version::new(12, 1, 0, 69588)).is_err());
+     }
++
++    #[test]
++    fn builtin_specs_reproduce_the_verified_tables() {
++        for recipe in &RECIPES {
++            let spec = recipe.spec();
++            assert_eq!(spec.version, recipe.version);
++            assert_eq!(spec.text_size, recipe.text_size);
++            assert_eq!(spec.holds_entry(), recipe.holds_entry());
++            assert_eq!(spec.stub_rva(), recipe.stub_rva());
++            assert_eq!(spec.site("resolver"), Some(recipe.resolver));
++            assert_eq!(spec.urls[0].rva, recipe.urls[0]);
++            assert_eq!(spec.urls[1].rva, recipe.urls[1]);
++            assert_eq!(spec.image_hash, recipe.image_hash);
++            assert_eq!(spec.loader_hash, recipe.loader_hash);
++            // Split specs cannot pass generic validation (the skip table is
++            // build-specific); entry-hold specs must.
++            if recipe.holds_entry() {
++                spec.validate().unwrap();
++            }
++        }
++        let old = RECIPES[0].spec();
++        assert_eq!(old.urls[0].anchor_len, 53);
++        assert_eq!(old.urls[0].capacity, 54);
++        let new = RECIPES[2].spec();
++        assert_eq!(new.urls[0].anchor_len, 48);
++        assert_eq!(new.urls[0].capacity, 48);
++    }
+ }
+diff --git a/src/cmd/retail/runtime.rs b/src/cmd/retail/runtime.rs
+index ac544bc..3e9fda5 100644
+--- a/src/cmd/retail/runtime.rs
++++ b/src/cmd/retail/runtime.rs
+@@ -8,88 +8,31 @@ use windows_sys::Win32::System::Memory::{
+ };
+ 
+ use super::{process::Process, *};
++use crate::retail_recipe::{RecipeSpec, parse_signature, signature_matches};
+ 
+ struct CodeSite {
+     rva: usize,
+-    signature: &'static str,
++    signature: String,
+ }
+ 
+-fn code_sites(recipe: &Recipe) -> [CodeSite; 5] {
+-    if recipe.version.build == 70961 {
+-        return [
+-            CodeSite {
+-                rva: recipe.resolver,
+-                signature: "48 89 5C 24 08 57 48 83 EC 20 48 8B F9",
+-            },
+-            CodeSite {
+-                rva: recipe.gate,
+-                signature: "41 F6 C5 01 74 5C",
+-            },
+-            CodeSite {
+-                rva: recipe.helper,
+-                signature: "48 89 5C",
+-            },
+-            CodeSite {
+-                rva: recipe.result_bl,
+-                signature: "32 DB",
+-            },
+-            CodeSite {
+-                rva: recipe.result_edi,
+-                signature: "E8 4A 3C 00 00 44 0F",
+-            },
+-        ];
+-    }
+-    [
+-        CodeSite {
+-            rva: recipe.resolver,
+-            signature: "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 ?? ?? 48 ?? ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 ?? ?? ?? ?? ?? ?? 48 ?? ?? 74 ?? 48 ?? CD",
+-        },
+-        CodeSite {
+-            rva: recipe.gate,
+-            signature: if recipe.holds_entry() {
+-                "41 F6 C5 01 74 5C 85 ED 74 16 48 8B 0D 3C 71 01 01 8B D5 E8"
+-            } else {
+-                "41 F6 C5 01 74 ?? 85 ED 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D5 E8"
+-            },
+-        },
+-        CodeSite {
+-            rva: recipe.helper,
+-            signature: "48 89 5C 24 18 57 48 83 EC 40 80 79 5D 00 48 8B F9",
+-        },
+-        CodeSite {
+-            rva: recipe.result_bl,
+-            signature: if recipe.holds_entry() {
+-                "32 DB EB 02 B3 01 48 8B CE FF 15 8B 4D F8 00"
+-            } else {
+-                "?? ?? EB 02 B3 01 48 8B CE FF 15 FB 10 25 00"
+-            },
+-        },
+-        CodeSite {
+-            rva: recipe.result_edi,
+-            signature: if recipe.holds_entry() {
+-                "E8 4A 3C 00 00 44 0F B6 F0 84 C0 0F 85 E5 02 00 00"
+-            } else {
+-                "?? ?? ?? ?? ?? ?? ?? B6 F0 84 C0 0F 85 ED 02 00 00"
+-            },
+-        },
+-    ]
++fn code_sites(recipe: &RecipeSpec) -> [CodeSite; 5] {
++    std::array::from_fn(|index| CodeSite {
++        rva: recipe.sites[index],
++        signature: recipe.signatures[index].clone(),
++    })
+ }
+ 
+ fn matches(actual: &[u8], signature: &str) -> bool {
+-    let pattern: Vec<_> = signature.split_whitespace().collect();
+-    actual.len() == pattern.len()
+-        && actual.iter().zip(pattern).all(|(&byte, expected)| {
+-            expected == "??" || u8::from_str_radix(expected, 16) == Ok(byte)
+-        })
++    parse_signature(signature).is_ok_and(|pattern| signature_matches(actual, &pattern))
+ }
+ 
+-fn validate_code(process: &Process, recipe: &Recipe) -> Result<()> {
++fn validate_code(process: &Process, recipe: &RecipeSpec) -> Result<()> {
+     for site in code_sites(recipe) {
+         let bytes = process.read(
+             process.base + site.rva,
+             site.signature.split_whitespace().count(),
+         )?;
+-        if !matches(&bytes, site.signature) {
++        if !matches(&bytes, &site.signature) {
+             return Err(format!("Decrypted code mismatch at RVA 0x{:X}", site.rva).into());
+         }
+     }
+@@ -116,7 +59,7 @@ fn wait_until<T>(
+ }
+ 
+ pub(super) fn launch(opts: &Options, plan: &Plan) -> Result<()> {
+-    let recipe = plan.recipe;
++    let recipe = &plan.recipe;
+     let process = Process::create(&plan.executable, &opts.config)?;
+     println!("Created client PID {}", process.pid);
+     for patch in &plan.data {
+@@ -221,7 +164,7 @@ pub(super) fn launch(opts: &Options, plan: &Plan) -> Result<()> {
+     let trampoline = handler + handler_len;
+     let mut trampoline_code = PROLOGUE.to_vec();
+     trampoline_code.extend_from_slice(&absolute_jump(
+-        process.base + recipe.resolver + PROLOGUE.len(),
++        process.base + recipe.sites[0] + PROLOGUE.len(),
+     ));
+     process.write(trampoline, &trampoline_code)?;
+     process.write(handler, &certificate_handler(path_address, trampoline))?;
+@@ -231,11 +174,11 @@ pub(super) fn launch(opts: &Options, plan: &Plan) -> Result<()> {
+     // The seven-byte EDI patch leaves B6 F0 as mov dh,0xF0. Preserve this
+     // measured instruction boundary; it is not a whole-instruction replacement.
+     let code_patches = [
+-        (recipe.resolver, detour),
+-        (recipe.gate + 4, vec![0x90, 0x90]),
+-        (recipe.helper, vec![0x33, 0xc0, 0xc3]),
+-        (recipe.result_bl, vec![0xb3, 0x01]),
+-        (recipe.result_edi, vec![0xbf, 0x01, 0, 0, 0, 0x90, 0x90]),
++        (recipe.sites[0], detour),
++        (recipe.sites[1] + 4, vec![0x90, 0x90]),
++        (recipe.sites[2], vec![0x33, 0xc0, 0xc3]),
++        (recipe.sites[3], vec![0xb3, 0x01]),
++        (recipe.sites[4], vec![0xbf, 0x01, 0, 0, 0, 0x90, 0x90]),
+     ];
+     for (rva, bytes) in &code_patches {
+         process.write(process.base + rva, bytes)?;
+@@ -262,20 +205,20 @@ mod tests {
+ 
+     #[test]
+     fn newer_signatures_reject_wrong_original_bytes_and_other_builds() {
+-        let sites = code_sites(&recipe::RECIPES[1]);
++        let sites = code_sites(&recipe::RECIPES[1].spec());
+         for (index, bytes) in [
+             (1, "41F6C501745C85ED7416488B0D3C7101018BD5E8"),
+             (3, "32DBEB02B301488BCEFF158B4DF800"),
+             (4, "E84A3C0000440FB6F084C00F85E5020000"),
+         ] {
+             let mut bytes = hex::decode(bytes).unwrap();
+-            assert!(matches(&bytes, sites[index].signature));
++            assert!(matches(&bytes, &sites[index].signature));
+             bytes[0] ^= 1;
+-            assert!(!matches(&bytes, sites[index].signature));
++            assert!(!matches(&bytes, &sites[index].signature));
+         }
+         assert!(!matches(
+             &hex::decode("32DBEB02B301488BCEFF15FB102500").unwrap(),
+-            sites[3].signature
++            &sites[3].signature
+         ));
+     }
+ 
+@@ -286,7 +229,7 @@ mod tests {
+         assert!(!matches(&[0x48, 0xff], "48 ?? C3"));
+         assert!(!matches(&[0x48, 0xff, 0xc3, 0], "48 ?? C3"));
+         assert!(
+-            code_sites(&recipe::RECIPES[0])[0]
++            code_sites(&recipe::RECIPES[0].spec())[0]
+                 .signature
+                 .starts_with("48 89 5C 24 08 57 48 83 EC 20 48 8B F9")
+         );
+@@ -294,7 +237,7 @@ mod tests {
+ 
+     #[test]
+     fn recipe_70961_signatures_match_expected_runtime_bytes() {
+-        let sites = code_sites(&recipe::RECIPES[2]);
++        let sites = code_sites(&recipe::RECIPES[2].spec());
+         for (index, bytes) in [
+             (0, "48895C2408574883EC20488BF9"),
+             (1, "41F6C501745C"),
+@@ -303,7 +246,23 @@ mod tests {
+             (4, "E84A3C0000440F"),
+         ] {
+             let bytes = hex::decode(bytes).unwrap();
+-            assert!(matches(&bytes, sites[index].signature));
++            assert!(matches(&bytes, &sites[index].signature));
+         }
+     }
++
++    #[test]
++    fn derived_exact_signatures_validate_like_builtin_ones() {
++        let mut spec = recipe::RECIPES[2].spec();
++        // A derived recipe pins the concrete decrypted bytes, not wildcards.
++        spec.signatures[1] = "41 F6 C5 01 74 5C 85 ED 74 16".into();
++        let sites = code_sites(&spec);
++        assert!(matches(
++            &hex::decode("41F6C501745C85ED7416").unwrap(),
++            &sites[1].signature
++        ));
++        assert!(!matches(
++            &hex::decode("41F6C501745D85ED7416").unwrap(),
++            &sites[1].signature
++        ));
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 4456954..f7b43cf 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -80,6 +80,7 @@ pub mod patcher;
+ pub mod patterns;
+ pub mod platform;
+ pub mod portal_domain;
++pub mod retail_recipe;
+ pub mod trinity;
+ pub mod version;
+ 
+diff --git a/src/retail_recipe/derive.rs b/src/retail_recipe/derive.rs
+new file mode 100644
+index 0000000..ee8f3a3
+--- /dev/null
++++ b/src/retail_recipe/derive.rs
+@@ -0,0 +1,622 @@
++//! Derive a retail recipe from a client the operator owns.
++//!
++//! Inputs are the on-disk `Wow.exe` (version resource, data slots, identity
++//! hash), its `Wow_loader.dll` (identity hash), and a raw dump of the
++//! Arxan-decrypted `.text` section produced by `wow-patcher dump-text` on
++//! Windows or Wine. Every code site and data slot must be located
++//! unambiguously and match its known signature or anchor; anything else is
++//! a hard error, never a guess. The result still has to pass the runtime's
++//! identity and live-byte checks at launch.
++
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    path::{Path, PathBuf},
++};
++
++use super::*;
++use crate::platform::extract_version;
++
++/// Operator inputs for [`derive`].
++pub struct DeriveOptions {
++    /// Path to the on-disk `Wow.exe`.
++    pub executable: PathBuf,
++    /// Raw decrypted `.text` dump (from `dump-text`), covering the section
++    /// from RVA 0x1000.
++    pub text_dump: PathBuf,
++    /// `Wow_loader.dll`; defaults to the file beside the executable.
++    pub loader: Option<PathBuf>,
++    /// Manual RVA selections (`--set name=0x...`) for sites or slots whose
++    /// signatures are ambiguous. Overrides never waive signature checks.
++    pub overrides: BTreeMap<String, usize>,
++}
++
++/// File-backed data region used for slot scanning.
++struct DataRegion {
++    rva: usize,
++    start: usize,
++    end: usize,
++}
++
++fn data_regions(pe: &goblin::pe::PE, bytes: &[u8]) -> Vec<DataRegion> {
++    pe.sections
++        .iter()
++        .filter(|s| matches!(s.name().ok(), Some(".rdata" | ".data")) && s.size_of_raw_data > 0)
++        .filter_map(|s| {
++            let start = s.pointer_to_raw_data as usize;
++            let end = start + s.size_of_raw_data as usize;
++            (end <= bytes.len()).then_some(DataRegion {
++                rva: s.virtual_address as usize,
++                start,
++                end,
++            })
++        })
++        .collect()
++}
++
++fn scan_regions(regions: &[DataRegion], bytes: &[u8], needle: &[u8]) -> Vec<usize> {
++    let mut hits = Vec::new();
++    for region in regions {
++        let data = &bytes[region.start..region.end];
++        let mut offset = 0;
++        while let Some(found) = data[offset..]
++            .windows(needle.len())
++            .position(|window| window == needle)
++        {
++            let at = offset + found;
++            hits.push(region.rva + at);
++            offset = at + 1;
++        }
++    }
++    hits
++}
++
++fn region_for(regions: &[DataRegion], rva: usize, size: usize) -> Result<&DataRegion, String> {
++    regions
++        .iter()
++        .find(|r| rva >= r.rva && rva + size <= r.rva + (r.end - r.start))
++        .ok_or_else(|| format!("RVA 0x{rva:X} (+{size}) lies outside a file-backed data section"))
++}
++
++fn slot_bytes<'a>(
++    regions: &[DataRegion],
++    bytes: &'a [u8],
++    rva: usize,
++    size: usize,
++) -> Result<&'a [u8], String> {
++    let region = region_for(regions, rva, size)?;
++    let offset = region.start + rva - region.rva;
++    Ok(&bytes[offset..offset + size])
++}
++
++fn describe_hits(hits: &[usize]) -> String {
++    hits.iter()
++        .map(|h| format!("0x{h:X}"))
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++/// Locate the resolver: prefer a unique long-signature match; otherwise walk
++/// back from the stable `cmp edx, 7725530` file-ID comparison to the function
++/// prologue. Returns (dump offset, signature length).
++fn find_resolver(dump: &[u8]) -> Result<(usize, usize), String> {
++    let long_len = parse_signature(RESOLVER_LONG)?.len();
++    let long_hits = scan_all(dump, RESOLVER_LONG)?;
++    if long_hits.len() == 1 {
++        return Ok((long_hits[0], long_len));
++    }
++    let prologue: Vec<u8> = parse_signature(RESOLVER_PROLOGUE)?
++        .into_iter()
++        .map(|b| b.expect("prologue is literal"))
++        .collect();
++    let mut starts = BTreeSet::new();
++    for cmp in scan_all(dump, RESOLVER_FILE_ID_CMP)? {
++        let lo = cmp.saturating_sub(0x400);
++        if let Some(found) = dump[lo..cmp]
++            .windows(prologue.len())
++            .rposition(|window| window == prologue)
++        {
++            starts.insert(lo + found);
++        }
++    }
++    if starts.len() == 1 {
++        let site = *starts.iter().next().expect("one element");
++        let len = if long_hits.contains(&site) {
++            long_len
++        } else {
++            prologue.len()
++        };
++        return Ok((site, len));
++    }
++    let intersection: Vec<_> = long_hits.iter().filter(|h| starts.contains(h)).collect();
++    if intersection.len() == 1 {
++        return Ok((*intersection[0], long_len));
++    }
++    Err(format!(
++        "resolver: cannot locate the certificate file-path resolver unambiguously \
++         ({} long-signature hits, {} prologues before the file-ID comparison: {}); \
++         inspect the dump and pass --set resolver=0xRVA",
++        long_hits.len(),
++        starts.len(),
++        describe_hits(&starts.iter().copied().collect::<Vec<_>>())
++    ))
++}
++
++/// Measure the first NGDP URL slot extent: the 48-byte prefix, the optional
++/// `%s/%s` tail, and an optional NUL. Mirrors the verified 68887/69587 (53+1)
++/// and 70961 (48, no NUL) layouts.
++fn url0_extent(bytes: &[u8]) -> (usize, usize) {
++    let mut anchor_len = URL0_PREFIX.len();
++    if bytes[anchor_len..].starts_with(URL0_SUFFIX.as_bytes()) {
++        anchor_len += URL0_SUFFIX.len();
++    }
++    let capacity = anchor_len + usize::from(bytes.get(anchor_len) == Some(&0));
++    (anchor_len, capacity)
++}
++
++fn resolve_site(
++    index: usize,
++    dump: &[u8],
++    overrides: &BTreeMap<String, usize>,
++    previous: &[usize; 5],
++) -> Result<usize, String> {
++    let name = SITE_NAMES[index];
++    if let Some(&rva) = overrides.get(name) {
++        if rva < TEXT_START || rva >= TEXT_START + dump.len() {
++            return Err(format!(
++                "{name}: override RVA 0x{rva:X} lies outside the dumped .text"
++            ));
++        }
++        let offset = rva - TEXT_START;
++        let template = if index == 0 {
++            RESOLVER_PROLOGUE
++        } else {
++            DISCOVERY_TEMPLATES[index]
++        };
++        let pattern = parse_signature(template)?;
++        let window = dump
++            .get(offset..offset + pattern.len())
++            .ok_or_else(|| format!("{name}: override RVA 0x{rva:X} has too few dumped bytes"))?;
++        if !signature_matches(window, &pattern) {
++            return Err(format!(
++                "{name}: override RVA 0x{rva:X} does not match the site signature; refusing"
++            ));
++        }
++        return Ok(offset);
++    }
++    if index == 0 {
++        return find_resolver(dump).map(|(offset, _)| offset);
++    }
++    let hits = scan_all(dump, DISCOVERY_TEMPLATES[index])?;
++    match hits.len() {
++        1 => Ok(hits[0]),
++        0 => Err(format!(
++            "{name}: signature not found in the decrypted .text; this build needs manual \
++             reverse engineering (see docs/src/howto-new-retail-build.md)"
++        )),
++        _ if name == "result_edi" => {
++            // The EDI site sits in the same function region, shortly before
++            // the BL site (measured deltas ~0x2900 on verified builds).
++            let bl = previous[3] - TEXT_START;
++            let lo = bl.saturating_sub(0x4000);
++            let near: Vec<_> = hits
++                .iter()
++                .copied()
++                .filter(|&h| h >= lo && h < bl)
++                .collect();
++            if near.len() == 1 {
++                Ok(near[0])
++            } else {
++                Err(format!(
++                    "{name}: signature matches {} locations ({}); {} lie before result_bl; \
++                     pass --set result_edi=0xRVA",
++                    hits.len(),
++                    describe_hits(&hits.iter().map(|h| TEXT_START + h).collect::<Vec<_>>()),
++                    near.len()
++                ))
++            }
++        }
++        _ => Err(format!(
++            "{name}: signature matches {} locations ({}); pass --set {name}=0xRVA",
++            hits.len(),
++            describe_hits(&hits.iter().map(|h| TEXT_START + h).collect::<Vec<_>>())
++        )),
++    }
++}
++
++fn resolve_data_slot(
++    name: &str,
++    needle: &[u8],
++    min_room: usize,
++    regions: &[DataRegion],
++    bytes: &[u8],
++    overrides: &BTreeMap<String, usize>,
++) -> Result<usize, String> {
++    if let Some(&rva) = overrides.get(name) {
++        let actual =
++            slot_bytes(regions, bytes, rva, needle.len()).map_err(|e| format!("{name}: {e}"))?;
++        if actual != needle {
++            return Err(format!(
++                "{name}: override RVA 0x{rva:X} does not hold the original anchor bytes; refusing"
++            ));
++        }
++        region_for(regions, rva, min_room).map_err(|e| format!("{name}: {e}"))?;
++        return Ok(rva);
++    }
++    let hits = scan_regions(regions, bytes, needle);
++    match hits.len() {
++        1 => {
++            region_for(regions, hits[0], min_room).map_err(|e| format!("{name}: {e}"))?;
++            Ok(hits[0])
++        }
++        0 => Err(format!(
++            "{name}: original bytes not found in .rdata/.data; this build needs manual \
++             reverse engineering (see docs/src/howto-new-retail-build.md)"
++        )),
++        _ => Err(format!(
++            "{name}: original bytes match {} locations ({}); pass --set {name}=0xRVA",
++            hits.len(),
++            describe_hits(&hits)
++        )),
++    }
++}
++
++/// Human-readable derivation report for the CLI.
++pub fn report(spec: &RecipeSpec) -> String {
++    use std::fmt::Write;
++    let mut out = String::new();
++    let _ = writeln!(out, "Derived retail recipe for {}", spec.version);
++    let _ = writeln!(out, "  .text size: 0x{:X}", spec.text_size);
++    if let Sweep::EntryHold {
++        entry_rva,
++        rdata_size,
++        stub_rva,
++    } = spec.sweep
++    {
++        let _ = writeln!(
++            out,
++            "  sweep: entry-hold (entry 0x{entry_rva:X}, .rdata 0x{rdata_size:X} bytes, storage 0x{stub_rva:X})"
++        );
++    }
++    for (index, &name) in SITE_NAMES.iter().enumerate() {
++        let _ = writeln!(out, "  {name}: RVA 0x{:X}", spec.sites[index]);
++        let _ = writeln!(out, "    {}", spec.signatures[index]);
++    }
++    let _ = writeln!(out, "  ed25519: RVA 0x{:X}", spec.ed25519);
++    let _ = writeln!(out, "  portal: RVA 0x{:X}", spec.portal);
++    for (index, slot) in spec.urls.iter().enumerate() {
++        let _ = writeln!(
++            out,
++            "  url{index}: RVA 0x{:X} (anchor {} bytes, capacity {})",
++            slot.rva, slot.anchor_len, slot.capacity
++        );
++    }
++    let _ = writeln!(out, "  image SHA-256: {}", spec.image_hash);
++    let _ = writeln!(out, "  loader SHA-256: {}", spec.loader_hash);
++    let _ = writeln!(
++        out,
++        "WARNING: this recipe is UNVERIFIED. Validate it with a dry run, then a live\n\
++         launch on Windows x64 (or Wine): wow-patcher launch -l Wow.exe \\\n\
++         --server-cert server.pem --recipe-file <recipe> -v"
++    );
++    out
++}
++
++/// Derive a complete recipe. Fails closed on any ambiguity or mismatch.
++pub fn derive(opts: &DeriveOptions) -> Result<RecipeSpec, String> {
++    for key in opts.overrides.keys() {
++        if !SITE_NAMES.contains(&key.as_str())
++            && !["ed25519", "portal", "url0", "url1"].contains(&key.as_str())
++        {
++            return Err(format!(
++                "unknown --set key '{key}'; expected one of resolver, gate, helper, \
++                 result_bl, result_edi, ed25519, portal, url0, url1"
++            ));
++        }
++    }
++    let bytes = std::fs::read(&opts.executable)
++        .map_err(|e| format!("Cannot read {}: {e}", opts.executable.display()))?;
++    let pe = goblin::pe::PE::parse(&bytes).map_err(|e| format!("Not a PE image: {e}"))?;
++    if !pe.is_64 || pe.header.coff_header.machine != 0x8664 {
++        return Err("Recipe derivation requires an x64 PE image".into());
++    }
++    let version =
++        extract_version(&opts.executable).ok_or("Cannot read the executable's file version")?;
++    if version.major < 12 {
++        return Err(format!(
++            "{version} is not a retail 12.x+ build; use the static patcher or the legacy \
++             launch strategy instead"
++        ));
++    }
++    let text = pe
++        .sections
++        .iter()
++        .find(|s| s.name().ok() == Some(".text"))
++        .ok_or("Missing .text section")?;
++    if text.virtual_address as usize != TEXT_START {
++        return Err(format!(
++            "Unexpected .text virtual address 0x{:X}; retail recipes require 0x1000",
++            text.virtual_address
++        ));
++    }
++    let text_size = text.virtual_size as usize;
++    let rdata = pe
++        .sections
++        .iter()
++        .find(|s| s.name().ok() == Some(".rdata"))
++        .ok_or("Missing .rdata section")?;
++    let stub_rva = rdata.virtual_address as usize;
++    let expected_stub = (TEXT_START + text_size).next_multiple_of(0x1000);
++    if stub_rva != expected_stub {
++        return Err(format!(
++            "Unsupported startup layout: .rdata starts at 0x{stub_rva:X}, expected the \
++             page-aligned end of .text (0x{expected_stub:X}). Entry-hold builds (12.1.0+) \
++             place borrowed sweep storage there; this image needs manual reverse \
++             engineering (see docs/src/howto-new-retail-build.md)"
++        ));
++    }
++    let entry_rva = pe.entry as usize;
++    if entry_rva < TEXT_START || entry_rva + 64 > TEXT_START + text_size {
++        return Err("Entry point must lie inside .text with 64 readable bytes".into());
++    }
++    let dump = std::fs::read(&opts.text_dump)
++        .map_err(|e| format!("Cannot read {}: {e}", opts.text_dump.display()))?;
++    if dump.len() < text_size {
++        return Err(format!(
++            "Text dump covers {} bytes but .text is 0x{text_size:X}; dump the full section \
++             with dump-text after Arxan decryption",
++            dump.len()
++        ));
++    }
++    let dump = &dump[..text_size];
++
++    let mut sites = [0usize; 5];
++    let mut signatures = [const { String::new() }; 5];
++    for index in 0..5 {
++        let offset = resolve_site(index, dump, &opts.overrides, &sites)?;
++        sites[index] = TEXT_START + offset;
++        let len = if index == 0 {
++            let long = parse_signature(RESOLVER_LONG)?;
++            if dump
++                .get(offset..offset + long.len())
++                .is_some_and(|w| signature_matches(w, &long))
++            {
++                long.len()
++            } else {
++                parse_signature(RESOLVER_PROLOGUE)?.len()
++            }
++        } else {
++            parse_signature(DISCOVERY_TEMPLATES[index])?.len()
++        };
++        signatures[index] = concrete_signature(dump, offset, len)?;
++    }
++    if sites.iter().collect::<BTreeSet<_>>().len() != sites.len() {
++        return Err("Code sites overlap; refusing to derive a recipe".into());
++    }
++
++    let regions = data_regions(&pe, &bytes);
++    if regions.is_empty() {
++        return Err("No file-backed .rdata/.data sections to scan".into());
++    }
++    let ed25519 = resolve_data_slot(
++        "ed25519",
++        ED25519_ANCHOR,
++        32,
++        &regions,
++        &bytes,
++        &opts.overrides,
++    )?;
++    let portal = resolve_data_slot(
++        "portal",
++        PORTAL_ANCHOR,
++        19,
++        &regions,
++        &bytes,
++        &opts.overrides,
++    )?;
++    let url0_rva = resolve_data_slot(
++        "url0",
++        URL0_PREFIX.as_bytes(),
++        URL0_PREFIX.len(),
++        &regions,
++        &bytes,
++        &opts.overrides,
++    )?;
++    let (anchor_len, capacity) = url0_extent(slot_bytes(
++        &regions,
++        &bytes,
++        url0_rva,
++        UrlSlot::template(0).len() + 1,
++    )?);
++    region_for(&regions, url0_rva, capacity).map_err(|e| format!("url0: {e}"))?;
++    let url1_rva = resolve_data_slot(
++        "url1",
++        URL1_TEMPLATE.as_bytes(),
++        URL1_TEMPLATE.len(),
++        &regions,
++        &bytes,
++        &opts.overrides,
++    )?;
++    let url1_room = slot_bytes(&regions, &bytes, url1_rva, URL1_TEMPLATE.len() + 1)?;
++    let url1_capacity = URL1_TEMPLATE.len() + usize::from(url1_room[URL1_TEMPLATE.len()] == 0);
++
++    let loader_path = match &opts.loader {
++        Some(path) => path.clone(),
++        None => opts
++            .executable
++            .parent()
++            .unwrap_or(Path::new("."))
++            .join("Wow_loader.dll"),
++    };
++    let loader_bytes = std::fs::read(&loader_path)
++        .map_err(|e| format!("Cannot read {}: {e}", loader_path.display()))?;
++
++    let spec = RecipeSpec {
++        version,
++        text_size,
++        sites,
++        signatures,
++        ed25519,
++        portal,
++        urls: [
++            UrlSlot {
++                rva: url0_rva,
++                anchor_len,
++                capacity,
++            },
++            UrlSlot {
++                rva: url1_rva,
++                anchor_len: URL1_TEMPLATE.len(),
++                capacity: url1_capacity,
++            },
++        ],
++        image_hash: sha256_hex(&bytes),
++        loader_hash: sha256_hex(&loader_bytes),
++        sweep: Sweep::EntryHold {
++            entry_rva,
++            rdata_size: rdata.virtual_size as usize,
++            stub_rva,
++        },
++    };
++    spec.validate()?;
++    Ok(spec)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn dump_with_sites() -> Vec<u8> {
++        let mut dump = vec![0x90u8; 0x3000];
++        // Build a valid long-template instance directly from the pattern,
++        // filling wildcard bytes arbitrarily.
++        let pattern = parse_signature(RESOLVER_LONG).unwrap();
++        let mut resolver = vec![0x11u8; pattern.len()];
++        for (byte, want) in resolver.iter_mut().zip(&pattern) {
++            if let Some(want) = want {
++                *byte = *want;
++            }
++        }
++        dump[0x100..0x100 + resolver.len()].copy_from_slice(&resolver);
++        // File-ID comparison inside the resolver body.
++        let cmp = parse_signature(RESOLVER_FILE_ID_CMP).unwrap();
++        for (i, byte) in cmp.iter().enumerate() {
++            dump[0x140 + i] = byte.unwrap();
++        }
++        // Gate.
++        let gate = hex::decode("41F6C501745C85ED7416488B0D3C7101018BD5E8").unwrap();
++        dump[0x500..0x500 + gate.len()].copy_from_slice(&gate);
++        // Helper.
++        let helper = hex::decode("48895C2418574883EC4080795D00488BF9").unwrap();
++        dump[0x900..0x900 + helper.len()].copy_from_slice(&helper);
++        // BL and EDI sites, 0x900 apart.
++        let bl = hex::decode("32DBEB02B301488BCEFF158B4DF800").unwrap();
++        dump[0x2500..0x2500 + bl.len()].copy_from_slice(&bl);
++        let edi = hex::decode("E84A3C0000440FB6F084C00F85E5020000").unwrap();
++        dump[0x1C00..0x1C00 + edi.len()].copy_from_slice(&edi);
++        dump
++    }
++
++    #[test]
++    fn resolver_is_found_by_long_signature_or_file_id_walkback() {
++        let dump = dump_with_sites();
++        assert_eq!(find_resolver(&dump).unwrap().0, 0x100);
++        // Break a literal template byte (E8 at token 23); the file-ID
++        // walkback must still find the function.
++        let mut broken = dump.clone();
++        broken[0x100 + 23] ^= 0xFF;
++        let (offset, len) = find_resolver(&broken).unwrap();
++        assert_eq!(offset, 0x100);
++        assert_eq!(len, 13);
++    }
++
++    #[test]
++    fn resolver_ambiguity_is_an_error() {
++        let mut dump = dump_with_sites();
++        // Duplicate the whole resolver including the file-ID comparison.
++        let copy = dump[0x100..0x180].to_vec();
++        dump[0x1800..0x1880].copy_from_slice(&copy);
++        // Corrupt both long-template bodies so only walkback candidates remain.
++        dump[0x100 + 23] ^= 0xFF;
++        dump[0x1800 + 23] ^= 0xFF;
++        let err = find_resolver(&dump).unwrap_err();
++        assert!(err.contains("--set resolver"));
++    }
++
++    #[test]
++    fn edi_ambiguity_resolves_by_proximity_to_bl() {
++        let mut dump = dump_with_sites();
++        let edi = hex::decode("E84A3C0000440FB6F084C00F85E5020000").unwrap();
++        // A second EDI-like site outside the proximity window (after BL).
++        dump[0x2800..0x2800 + edi.len()].copy_from_slice(&edi);
++        let mut sites = [0usize; 5];
++        let overrides = BTreeMap::new();
++        sites[3] = TEXT_START + 0x2500;
++        assert_eq!(resolve_site(4, &dump, &overrides, &sites).unwrap(), 0x1C00);
++        // A second nearby candidate makes it ambiguous again.
++        dump[0x2000..0x2000 + edi.len()].copy_from_slice(&edi);
++        assert!(resolve_site(4, &dump, &overrides, &sites).is_err());
++    }
++
++    #[test]
++    fn overrides_still_require_matching_site_bytes() {
++        let dump = dump_with_sites();
++        let mut overrides = BTreeMap::new();
++        overrides.insert("gate".to_string(), TEXT_START + 0x500);
++        let sites = [0usize; 5];
++        assert_eq!(resolve_site(1, &dump, &overrides, &sites).unwrap(), 0x500);
++        overrides.insert("gate".to_string(), TEXT_START + 0x600);
++        assert!(
++            resolve_site(1, &dump, &overrides, &sites)
++                .unwrap_err()
++                .contains("refusing")
++        );
++    }
++
++    #[test]
++    fn url0_extent_covers_verified_layouts() {
++        let mut full = UrlSlot::template(0).as_bytes().to_vec();
++        full.push(0);
++        assert_eq!(url0_extent(&full), (53, 54));
++        let mut truncated = URL0_PREFIX.as_bytes().to_vec();
++        truncated.extend_from_slice(b"NEXT");
++        assert_eq!(url0_extent(&truncated), (48, 48));
++        let mut short_nul = URL0_PREFIX.as_bytes().to_vec();
++        short_nul.push(0);
++        assert_eq!(url0_extent(&short_nul), (48, 49));
++    }
++
++    #[test]
++    fn data_slot_scanning_requires_uniqueness_and_room() {
++        // One region: RVA 0x4000 backed by file bytes 0..0x200.
++        let mut bytes = vec![0u8; 0x200];
++        bytes[0x10..0x10 + ED25519_ANCHOR.len()].copy_from_slice(ED25519_ANCHOR);
++        let regions = vec![DataRegion {
++            rva: 0x4000,
++            start: 0,
++            end: 0x200,
++        }];
++        let overrides = BTreeMap::new();
++        assert_eq!(
++            resolve_data_slot("ed25519", ED25519_ANCHOR, 32, &regions, &bytes, &overrides).unwrap(),
++            0x4010
++        );
++        bytes[0x80..0x80 + ED25519_ANCHOR.len()].copy_from_slice(ED25519_ANCHOR);
++        assert!(
++            resolve_data_slot("ed25519", ED25519_ANCHOR, 32, &regions, &bytes, &overrides)
++                .unwrap_err()
++                .contains("2 locations")
++        );
++        let mut overrides = BTreeMap::new();
++        overrides.insert("ed25519".to_string(), 0x4080);
++        assert_eq!(
++            resolve_data_slot("ed25519", ED25519_ANCHOR, 32, &regions, &bytes, &overrides).unwrap(),
++            0x4080
++        );
++        overrides.insert("ed25519".to_string(), 0x4000);
++        assert!(
++            resolve_data_slot("ed25519", ED25519_ANCHOR, 32, &regions, &bytes, &overrides)
++                .unwrap_err()
++                .contains("refusing")
++        );
++    }
++}
+diff --git a/src/retail_recipe/mod.rs b/src/retail_recipe/mod.rs
+new file mode 100644
+index 0000000..98e18a8
+--- /dev/null
++++ b/src/retail_recipe/mod.rs
+@@ -0,0 +1,712 @@
++//! Retail runtime recipe specifications: the shared, cross-platform half of
++//! the retail launch strategy.
++//!
++//! A recipe pins one exact client build: its version, SHA-256 identities,
++//! `.text` layout, five code-site RVAs with their expected decrypted bytes,
++//! and the data-slot RVAs rewritten before the process resumes. Built-in
++//! recipes are verified by maintainers on real hardware; derived recipes are
++//! produced by [`derive`] from a client the operator owns and remain
++//! unverified until a live launch succeeds, but pass through the same
++//! fail-closed validation chain at runtime.
++//!
++//! This module deliberately avoids Win32 APIs so recipe derivation and
++//! parsing work (and are tested) on every host.
++
++pub mod derive;
++
++use crate::platform::Version;
++
++/// RVA where `.text` starts in every supported retail image.
++pub const TEXT_START: usize = 0x1000;
++
++/// Original bytes anchoring the Blizzard Ed25519 public-key slot.
++pub const ED25519_ANCHOR: &[u8] = &[0x15, 0xd6, 0x18, 0xbd, 0x7d, 0xb5, 0x77, 0xbd];
++/// Original portal-suffix slot, NUL included (19 bytes).
++pub const PORTAL_ANCHOR: &[u8] = b".actual.battle.net\0";
++/// Stable prefix of the first NGDP version URL (48 bytes).
++pub const URL0_PREFIX: &str = "https://cn.version.battlenet.com.cn/v2/products/";
++/// Optional tail of the first NGDP version URL on builds that keep it.
++pub const URL0_SUFFIX: &str = "%s/%s";
++/// Second NGDP version URL template (47 bytes).
++pub const URL1_TEMPLATE: &str = "https://%s.version.battle.net/v2/products/%s/%s";
++
++/// The five patched code sites, in canonical order.
++pub const SITE_NAMES: [&str; 5] = ["resolver", "gate", "helper", "result_bl", "result_edi"];
++/// Minimum signature lengths: each site's runtime patch must be fully
++/// covered by validated bytes (detour 13, gate+4 NOP 2, helper 3, BL 2, EDI 7).
++pub const SITE_MIN_SIG: [usize; 5] = [13, 6, 3, 2, 7];
++
++/// Certificate file-path resolver prologue (13 bytes). Also the detour size.
++pub const RESOLVER_PROLOGUE: &str = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9";
++/// Long resolver signature shared by the 68887/69587 verified recipes.
++pub const RESOLVER_LONG: &str = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 ?? ?? 48 ?? ?? ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 ?? ?? ?? ?? ?? ?? 48 ?? ?? 74 ?? 48 ?? CD";
++/// `cmp edx, 7725530` — the stable certificate file ID comparison inside the
++/// resolver. Used to relocate the function when the long signature drifts.
++pub const RESOLVER_FILE_ID_CMP: &str = "81 FA DA E2 75 00";
++/// Gate signature with build-specific branch and RIP displacements wildcarded.
++pub const GATE_DISCOVERY: &str = "41 F6 C5 01 74 ?? 85 ED 74 ?? 48 8B 0D ?? ?? ?? ?? 8B D5 E8";
++/// Zero-return helper prologue (16 bytes, fixed across verified builds).
++pub const HELPER_DISCOVERY: &str = "48 89 5C 24 18 57 48 83 EC 40 80 79 5D 00 48 8B F9";
++/// BL result site with the IAT-call displacement wildcarded.
++pub const RESULT_BL_DISCOVERY: &str = "?? ?? EB 02 B3 01 48 8B CE FF 15 ?? ?? ?? ??";
++/// EDI result site with call and branch displacements wildcarded. The
++/// `B6 F0 84 C0 0F 85` tail pins the measured instruction boundary the
++/// seven-byte patch relies on.
++pub const RESULT_EDI_DISCOVERY: &str = "?? ?? ?? ?? ?? ?? ?? B6 F0 84 C0 0F 85 ?? ?? ?? ??";
++
++/// Discovery templates in canonical site order.
++pub const DISCOVERY_TEMPLATES: [&str; 5] = [
++    RESOLVER_LONG,
++    GATE_DISCOVERY,
++    HELPER_DISCOVERY,
++    RESULT_BL_DISCOVERY,
++    RESULT_EDI_DISCOVERY,
++];
++
++/// How the code-page preparation sweep handles the Arxan-encrypted `.text`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Sweep {
++    /// Newer builds (12.1.0+): hold the entry point with `EB FE`, sweep the
++    /// whole `.text` from borrowed `.rdata` storage, then restore everything.
++    EntryHold {
++        entry_rva: usize,
++        rdata_size: usize,
++        stub_rva: usize,
++    },
++    /// The 12.0.7.68887 layout: a split sweep skipping 100 fixed pages.
++    /// Only the built-in recipe carries the verified skip table; derived
++    /// recipes cannot use this layout.
++    Split,
++}
++
++/// One NGDP version-URL slot: where it lives, how many original template
++/// bytes anchor it, and the total writable capacity including any NUL.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct UrlSlot {
++    pub rva: usize,
++    pub anchor_len: usize,
++    pub capacity: usize,
++}
++
++impl UrlSlot {
++    /// The original template this slot anchors against.
++    pub fn template(index: usize) -> &'static str {
++        match index {
++            0 => "https://cn.version.battlenet.com.cn/v2/products/%s/%s",
++            _ => URL1_TEMPLATE,
++        }
++    }
++
++    /// Original anchor bytes for this slot.
++    pub fn anchor(&self, index: usize) -> &'static [u8] {
++        &Self::template(index).as_bytes()[..self.anchor_len]
++    }
++}
++
++/// A complete, owned recipe for one exact client build.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct RecipeSpec {
++    pub version: Version,
++    pub text_size: usize,
++    /// Code-site RVAs in canonical order (see [`SITE_NAMES`]).
++    pub sites: [usize; 5],
++    /// Expected decrypted bytes at each site, hex with `??` wildcards allowed.
++    pub signatures: [String; 5],
++    pub ed25519: usize,
++    pub portal: usize,
++    pub urls: [UrlSlot; 2],
++    pub image_hash: String,
++    pub loader_hash: String,
++    pub sweep: Sweep,
++}
++
++impl RecipeSpec {
++    pub fn site(&self, name: &str) -> Option<usize> {
++        SITE_NAMES
++            .iter()
++            .position(|&n| n == name)
++            .map(|i| self.sites[i])
++    }
++
++    pub fn holds_entry(&self) -> bool {
++        matches!(self.sweep, Sweep::EntryHold { .. })
++    }
++
++    pub fn stub_rva(&self) -> usize {
++        match self.sweep {
++            Sweep::EntryHold { stub_rva, .. } => stub_rva,
++            // Split-sweep builds run the reader from the exact virtual end
++            // of .text, not the next page boundary (verified on 68887).
++            Sweep::Split => TEXT_START + self.text_size,
++        }
++    }
++
++    /// Structural validation. Identity (hash) and live-byte checks happen at
++    /// launch; this catches malformed or internally inconsistent specs early.
++    pub fn validate(&self) -> Result<(), String> {
++        if self.version.major < 12 || self.version.build == 0 {
++            return Err(format!(
++                "Recipe version {} is not a retail 12.x+ build",
++                self.version
++            ));
++        }
++        if self.text_size == 0 {
++            return Err("text_size must be non-zero".into());
++        }
++        let text_end = TEXT_START + self.text_size;
++        for (i, &rva) in self.sites.iter().enumerate() {
++            if rva < TEXT_START || rva >= text_end {
++                return Err(format!(
++                    "{} RVA 0x{rva:X} lies outside .text",
++                    SITE_NAMES[i]
++                ));
++            }
++            let sig = parse_signature(&self.signatures[i])
++                .map_err(|e| format!("{} signature: {e}", SITE_NAMES[i]))?;
++            if sig.len() < SITE_MIN_SIG[i] {
++                return Err(format!(
++                    "{} signature covers {} bytes; the runtime patch needs at least {}",
++                    SITE_NAMES[i],
++                    sig.len(),
++                    SITE_MIN_SIG[i]
++                ));
++            }
++            if rva + sig.len() > text_end {
++                return Err(format!(
++                    "{} signature extends past the end of .text",
++                    SITE_NAMES[i]
++                ));
++            }
++        }
++        for (index, slot) in self.urls.iter().enumerate() {
++            let template_len = UrlSlot::template(index).len();
++            let valid_anchor = if index == 0 {
++                slot.anchor_len == URL0_PREFIX.len() || slot.anchor_len == template_len
++            } else {
++                slot.anchor_len == template_len
++            };
++            if !valid_anchor {
++                return Err(format!(
++                    "url{index} anchor_len {} does not match a known template extent",
++                    slot.anchor_len
++                ));
++            }
++            if slot.capacity < slot.anchor_len || slot.capacity > slot.anchor_len + 1 {
++                return Err(format!(
++                    "url{index} capacity {} must equal anchor_len or anchor_len + 1",
++                    slot.capacity
++                ));
++            }
++        }
++        for (name, hash) in [
++            ("image_hash", &self.image_hash),
++            ("loader_hash", &self.loader_hash),
++        ] {
++            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
++                return Err(format!("{name} must be 64 hex characters"));
++            }
++        }
++        match self.sweep {
++            Sweep::EntryHold {
++                entry_rva,
++                rdata_size,
++                stub_rva,
++            } => {
++                if stub_rva != text_end.next_multiple_of(0x1000) {
++                    return Err(format!(
++                        "stub_rva 0x{stub_rva:X} must be the page-aligned end of .text (0x{:X})",
++                        text_end.next_multiple_of(0x1000)
++                    ));
++                }
++                if entry_rva < TEXT_START || entry_rva + 64 > text_end {
++                    return Err("entry_rva must lie inside .text with 64 readable bytes".into());
++                }
++                if rdata_size == 0 {
++                    return Err("rdata_size must be non-zero".into());
++                }
++            }
++            Sweep::Split => {
++                return Err(
++                    "Split-sweep recipes require the verified 68887 skip table; \
++                     derive-recipe only produces entry-hold recipes"
++                        .into(),
++                );
++            }
++        }
++        Ok(())
++    }
++
++    /// Serialize to the plain-text recipe format (format 1).
++    pub fn serialize(&self) -> String {
++        let mut out = String::from(
++            "# wow-patcher retail recipe (format 1)\n\
++             # Derived recipes are UNVERIFIED until a live launch succeeds.\n\
++             # Identity hashes and decrypted-code signatures are still enforced.\n\
++             format = 1\n",
++        );
++        let mut line = |key: &str, value: String| {
++            out.push_str(key);
++            out.push_str(" = ");
++            out.push_str(&value);
++            out.push('\n');
++        };
++        line("version", self.version.to_string());
++        line("text_size", format!("0x{:X}", self.text_size));
++        for (i, &name) in SITE_NAMES.iter().enumerate() {
++            line(name, format!("0x{:X}", self.sites[i]));
++        }
++        line("ed25519", format!("0x{:X}", self.ed25519));
++        line("portal", format!("0x{:X}", self.portal));
++        for (index, slot) in self.urls.iter().enumerate() {
++            line(&format!("url{index}_rva"), format!("0x{:X}", slot.rva));
++            line(
++                &format!("url{index}_anchor_len"),
++                slot.anchor_len.to_string(),
++            );
++            line(&format!("url{index}_capacity"), slot.capacity.to_string());
++        }
++        match self.sweep {
++            Sweep::EntryHold {
++                entry_rva,
++                rdata_size,
++                stub_rva,
++            } => {
++                line("sweep", "entry-hold".into());
++                line("entry_rva", format!("0x{entry_rva:X}"));
++                line("rdata_size", format!("0x{rdata_size:X}"));
++                line("stub_rva", format!("0x{stub_rva:X}"));
++            }
++            Sweep::Split => line("sweep", "split".into()),
++        }
++        line("image_hash", self.image_hash.clone());
++        line("loader_hash", self.loader_hash.clone());
++        for (i, &name) in SITE_NAMES.iter().enumerate() {
++            line(&format!("{name}_sig"), self.signatures[i].clone());
++        }
++        out
++    }
++
++    /// Parse the plain-text recipe format. Strict: unknown keys, duplicate
++    /// keys, missing keys, and malformed values are all errors.
++    pub fn parse(text: &str) -> Result<Self, String> {
++        use std::collections::BTreeMap;
++        let mut fields: BTreeMap<String, (usize, String)> = BTreeMap::new();
++        for (index, raw) in text.lines().enumerate() {
++            let number = index + 1;
++            let line = raw.trim();
++            if line.is_empty() || line.starts_with('#') {
++                continue;
++            }
++            let (key, value) = line
++                .split_once('=')
++                .ok_or_else(|| format!("line {number}: expected 'key = value'"))?;
++            let key = key.trim();
++            let value = value.trim();
++            if fields
++                .insert(key.to_string(), (number, value.to_string()))
++                .is_some()
++            {
++                return Err(format!("line {number}: duplicate key '{key}'"));
++            }
++        }
++        fn usize_value(key: &str, entry: (usize, String)) -> Result<usize, String> {
++            let (number, value) = entry;
++            parse_usize(&value).map_err(|e| format!("line {number}: {key}: {e}"))
++        }
++        let mut take = |key: &str| -> Result<(usize, String), String> {
++            fields
++                .remove(key)
++                .ok_or_else(|| format!("missing required key '{key}'"))
++        };
++        let format_version = usize_value("format", take("format")?)?;
++        if format_version != 1 {
++            return Err(format!("unsupported recipe format {format_version}"));
++        }
++        let version_text = take("version")?.1;
++        let version = parse_version(&version_text)
++            .ok_or_else(|| format!("version '{version_text}' must be major.minor.patch.build"))?;
++        let text_size = usize_value("text_size", take("text_size")?)?;
++        let mut sites = [0usize; 5];
++        for (i, &name) in SITE_NAMES.iter().enumerate() {
++            sites[i] = usize_value(name, take(name)?)?;
++        }
++        let ed25519 = usize_value("ed25519", take("ed25519")?)?;
++        let portal = usize_value("portal", take("portal")?)?;
++        let mut urls = [UrlSlot {
++            rva: 0,
++            anchor_len: 0,
++            capacity: 0,
++        }; 2];
++        for (index, slot) in urls.iter_mut().enumerate() {
++            let key = format!("url{index}_rva");
++            slot.rva = usize_value(&key, take(&key)?)?;
++            let key = format!("url{index}_anchor_len");
++            slot.anchor_len = usize_value(&key, take(&key)?)?;
++            let key = format!("url{index}_capacity");
++            slot.capacity = usize_value(&key, take(&key)?)?;
++        }
++        let sweep_kind = take("sweep")?.1;
++        let sweep = match sweep_kind.as_str() {
++            "entry-hold" => {
++                let entry_rva = usize_value("entry_rva", take("entry_rva")?)?;
++                let rdata_size = usize_value("rdata_size", take("rdata_size")?)?;
++                let stub_rva = usize_value("stub_rva", take("stub_rva")?)?;
++                Sweep::EntryHold {
++                    entry_rva,
++                    rdata_size,
++                    stub_rva,
++                }
++            }
++            other => {
++                return Err(format!(
++                    "unsupported sweep '{other}'; format 1 recipes must use 'entry-hold'"
++                ));
++            }
++        };
++        let image_hash = take("image_hash")?.1.to_ascii_uppercase();
++        let loader_hash = take("loader_hash")?.1.to_ascii_uppercase();
++        let mut signatures = [const { String::new() }; 5];
++        for (i, &name) in SITE_NAMES.iter().enumerate() {
++            let sig = take(&format!("{name}_sig"))?.1;
++            parse_signature(&sig).map_err(|e| format!("{name}_sig: {e}"))?;
++            signatures[i] = normalize_signature(&sig);
++        }
++        if let Some((key, (number, _))) = fields.iter().next() {
++            return Err(format!("line {number}: unknown key '{key}'"));
++        }
++        let spec = Self {
++            version,
++            text_size,
++            sites,
++            signatures,
++            ed25519,
++            portal,
++            urls,
++            image_hash,
++            loader_hash,
++            sweep,
++        };
++        spec.validate()?;
++        Ok(spec)
++    }
++}
++
++/// Parse a dotted four-component version string.
++pub fn parse_version(text: &str) -> Option<Version> {
++    let mut parts = text.split('.');
++    let major = parts.next()?.trim().parse().ok()?;
++    let minor = parts.next()?.trim().parse().ok()?;
++    let patch = parts.next()?.trim().parse().ok()?;
++    let build = parts.next()?.trim().parse().ok()?;
++    if parts.next().is_some() {
++        return None;
++    }
++    Some(Version::new(major, minor, patch, build))
++}
++
++/// Parse `0x`-prefixed hex or decimal into usize.
++pub fn parse_usize(text: &str) -> Result<usize, String> {
++    let value = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
++        usize::from_str_radix(hex, 16)
++    } else {
++        text.parse::<usize>()
++    };
++    value.map_err(|_| format!("'{text}' is not a valid non-negative integer"))
++}
++
++/// Parse a hex signature with `??` wildcards into byte options.
++pub fn parse_signature(signature: &str) -> Result<Vec<Option<u8>>, String> {
++    let mut pattern = Vec::new();
++    for token in signature.split_whitespace() {
++        if token == "??" {
++            pattern.push(None);
++        } else {
++            let byte = u8::from_str_radix(token, 16)
++                .map_err(|_| format!("'{token}' is not a hex byte or '??'"))?;
++            pattern.push(Some(byte));
++        }
++    }
++    if pattern.is_empty() {
++        return Err("signature is empty".into());
++    }
++    Ok(pattern)
++}
++
++/// Uppercase, single-spaced signature text.
++pub fn normalize_signature(signature: &str) -> String {
++    signature
++        .split_whitespace()
++        .map(str::to_ascii_uppercase)
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++/// Whether `bytes` matches a parsed signature exactly (length and literals).
++pub fn signature_matches(bytes: &[u8], pattern: &[Option<u8>]) -> bool {
++    bytes.len() == pattern.len()
++        && bytes
++            .iter()
++            .zip(pattern)
++            .all(|(&byte, expected)| expected.is_none_or(|want| want == byte))
++}
++
++/// All offsets in `haystack` where the signature matches.
++pub fn scan_all(haystack: &[u8], signature: &str) -> Result<Vec<usize>, String> {
++    let pattern = parse_signature(signature)?;
++    if pattern.len() > haystack.len() {
++        return Ok(Vec::new());
++    }
++    Ok(haystack
++        .windows(pattern.len())
++        .enumerate()
++        .filter(|(_, window)| signature_matches(window, &pattern))
++        .map(|(offset, _)| offset)
++        .collect())
++}
++
++/// The single offset where the signature matches; ambiguity is an error.
++pub fn scan_unique(haystack: &[u8], signature: &str, what: &str) -> Result<usize, String> {
++    let hits = scan_all(haystack, signature)?;
++    match hits.len() {
++        1 => Ok(hits[0]),
++        0 => Err(format!(
++            "{what}: signature not found; the build needs manual reverse engineering \
++             (see docs/src/howto-new-retail-build.md)"
++        )),
++        _ => Err(format!(
++            "{what}: signature matches {} locations ({}); pass --set to pick the verified one",
++            hits.len(),
++            hits.iter()
++                .map(|h| format!("0x{:X}", TEXT_START + h))
++                .collect::<Vec<_>>()
++                .join(", ")
++        )),
++    }
++}
++
++/// Concrete signature bytes at a dump offset, as uppercase hex.
++pub fn concrete_signature(dump: &[u8], offset: usize, len: usize) -> Result<String, String> {
++    let bytes = dump
++        .get(offset..offset + len)
++        .ok_or_else(|| format!("signature at offset 0x{offset:X} extends past the dump"))?;
++    Ok(bytes
++        .iter()
++        .map(|b| format!("{b:02X}"))
++        .collect::<Vec<_>>()
++        .join(" "))
++}
++
++/// SHA-256 as uppercase hex, portable across hosts (also used by the runtime
++/// identity check so derivation and verification share one implementation).
++pub fn sha256_hex(bytes: &[u8]) -> String {
++    use sha2::{Digest, Sha256};
++    let hash = Sha256::digest(bytes);
++    hash.iter()
++        .map(|b| format!("{b:02X}"))
++        .collect::<Vec<_>>()
++        .join("")
++}
++
++/// Runtime signature table for the built-in verified recipes, preserved
++/// byte-for-byte from the original retail runtime.
++pub fn builtin_signatures(version: Version, sweep: Sweep) -> [String; 5] {
++    let holds_entry = matches!(sweep, Sweep::EntryHold { .. });
++    if version.build == 70961 {
++        return [
++            RESOLVER_PROLOGUE.into(),
++            "41 F6 C5 01 74 5C".into(),
++            "48 89 5C".into(),
++            "32 DB".into(),
++            "E8 4A 3C 00 00 44 0F".into(),
++        ];
++    }
++    [
++        RESOLVER_LONG.into(),
++        if holds_entry {
++            "41 F6 C5 01 74 5C 85 ED 74 16 48 8B 0D 3C 71 01 01 8B D5 E8".into()
++        } else {
++            GATE_DISCOVERY.into()
++        },
++        HELPER_DISCOVERY.into(),
++        if holds_entry {
++            "32 DB EB 02 B3 01 48 8B CE FF 15 8B 4D F8 00".into()
++        } else {
++            "?? ?? EB 02 B3 01 48 8B CE FF 15 FB 10 25 00".into()
++        },
++        if holds_entry {
++            "E8 4A 3C 00 00 44 0F B6 F0 84 C0 0F 85 E5 02 00 00".into()
++        } else {
++            "?? ?? ?? ?? ?? ?? ?? B6 F0 84 C0 0F 85 ED 02 00 00".into()
++        },
++    ]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sample() -> RecipeSpec {
++        RecipeSpec {
++            version: Version::new(12, 1, 7, 71423),
++            text_size: 0x4000,
++            sites: [0x1100, 0x1200, 0x1300, 0x1400, 0x1500],
++            signatures: [
++                concrete_signature(&[0x48; 64], 0, 13).unwrap(),
++                concrete_signature(&[0x41; 64], 0, 20).unwrap(),
++                concrete_signature(&[0x48; 64], 0, 16).unwrap(),
++                concrete_signature(&[0x32; 64], 0, 15).unwrap(),
++                concrete_signature(&[0xE8; 64], 0, 17).unwrap(),
++            ],
++            ed25519: 0x6000,
++            portal: 0x6100,
++            urls: [
++                UrlSlot {
++                    rva: 0x6200,
++                    anchor_len: 53,
++                    capacity: 54,
++                },
++                UrlSlot {
++                    rva: 0x6300,
++                    anchor_len: 47,
++                    capacity: 48,
++                },
++            ],
++            image_hash: "A".repeat(64),
++            loader_hash: "B".repeat(64),
++            sweep: Sweep::EntryHold {
++                entry_rva: 0x2000,
++                rdata_size: 0x1000,
++                stub_rva: 0x5000,
++            },
++        }
++    }
++
++    #[test]
++    fn recipe_text_round_trips() {
++        let spec = sample();
++        spec.validate().unwrap();
++        let text = spec.serialize();
++        assert_eq!(RecipeSpec::parse(&text).unwrap(), spec);
++    }
++
++    #[test]
++    fn parser_rejects_malformed_files() {
++        let spec = sample();
++        let good = spec.serialize();
++        assert!(RecipeSpec::parse("").is_err());
++        assert!(RecipeSpec::parse(&good.replace("format = 1", "format = 2")).is_err());
++        assert!(RecipeSpec::parse(&good.replace("sweep = entry-hold", "sweep = split")).is_err());
++        assert!(RecipeSpec::parse(&format!("{good}extra_key = 1\n")).is_err());
++        assert!(RecipeSpec::parse(&format!("{good}portal = 0x1\n")).is_err());
++        assert!(
++            RecipeSpec::parse(&good.replace("version = 12.1.7.71423", "version = 12.1.7")).is_err()
++        );
++        assert!(RecipeSpec::parse(&good.replace("image_hash = ", "image_hash = ZZ")).is_err());
++        assert!(RecipeSpec::parse(&good.replace("resolver_sig = ", "resolver_sig = QQ ")).is_err());
++        let mut missing = good.clone();
++        let line = good.lines().find(|l| l.starts_with("gate = ")).unwrap();
++        missing = missing.replace(&format!("{line}\n"), "");
++        assert!(RecipeSpec::parse(&missing).unwrap_err().contains("gate"));
++    }
++
++    #[test]
++    fn validation_enforces_layout_and_patch_coverage() {
++        let mut spec = sample();
++        spec.sweep = Sweep::Split;
++        assert!(spec.validate().is_err());
++        let mut spec = sample();
++        spec.sites[0] = 0x500; // below .text
++        assert!(spec.validate().is_err());
++        let mut spec = sample();
++        spec.signatures[0] = "48 89".into(); // shorter than the 13-byte detour
++        assert!(spec.validate().is_err());
++        let mut spec = sample();
++        spec.sweep = Sweep::EntryHold {
++            entry_rva: 0x2000,
++            rdata_size: 0x1000,
++            stub_rva: 0x6000, // not the page-aligned end of .text
++        };
++        assert!(spec.validate().is_err());
++        let mut spec = sample();
++        spec.urls[0].anchor_len = 40; // not a known extent
++        assert!(spec.validate().is_err());
++        let mut spec = sample();
++        spec.version = Version::new(11, 2, 7, 65299);
++        assert!(spec.validate().is_err());
++    }
++
++    #[test]
++    fn scanner_finds_unique_matches_and_rejects_ambiguity() {
++        let mut haystack = vec![0u8; 0x100];
++        haystack[0x40..0x44].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
++        assert_eq!(scan_unique(&haystack, "DE AD ?? EF", "test").unwrap(), 0x40);
++        haystack[0x80..0x84].copy_from_slice(&[0xDE, 0xAD, 0x00, 0xEF]);
++        let err = scan_unique(&haystack, "DE AD ?? EF", "test").unwrap_err();
++        assert!(err.contains("2 locations"));
++        assert!(err.contains("0x1040"));
++        assert!(
++            scan_unique(&haystack, "01 02 03", "test")
++                .unwrap_err()
++                .contains("not found")
++        );
++    }
++
++    #[test]
++    fn signatures_require_full_length_and_literal_bytes() {
++        let pattern = parse_signature("48 ?? C3").unwrap();
++        assert!(signature_matches(&[0x48, 0xFF, 0xC3], &pattern));
++        assert!(!signature_matches(&[0x49, 0xFF, 0xC3], &pattern));
++        assert!(!signature_matches(&[0x48, 0xFF], &pattern));
++        assert!(!signature_matches(&[0x48, 0xFF, 0xC3, 0x90], &pattern));
++        assert!(parse_signature("").is_err());
++        assert!(parse_signature("48 ZZ").is_err());
++    }
++
++    #[test]
++    fn sha256_matches_known_vectors() {
++        assert_eq!(
++            sha256_hex(b"abc"),
++            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
++        );
++        assert_eq!(
++            sha256_hex(b""),
++            "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
++        );
++    }
++
++    #[test]
++    fn url_templates_have_the_measured_lengths() {
++        assert_eq!(URL0_PREFIX.len(), 48);
++        assert_eq!(UrlSlot::template(0).len(), 53);
++        assert_eq!(URL1_TEMPLATE.len(), 47);
++        assert_eq!(PORTAL_ANCHOR.len(), 19);
++    }
++
++    #[test]
++    fn builtin_signature_table_preserves_the_verified_styles() {
++        let old = builtin_signatures(Version::new(12, 0, 7, 68887), Sweep::Split);
++        assert!(old[1].contains("74 ??"));
++        assert!(old[3].ends_with("FB 10 25 00"));
++        let mid = builtin_signatures(
++            Version::new(12, 1, 0, 69587),
++            Sweep::EntryHold {
++                entry_rva: 0x1d9e10,
++                rdata_size: 0xb5081c,
++                stub_rva: 0x3785000,
++            },
++        );
++        assert!(mid[1].contains("3C 71 01 01"));
++        assert!(mid[3].ends_with("8B 4D F8 00"));
++        let new = builtin_signatures(
++            Version::new(12, 1, 5, 70961),
++            Sweep::EntryHold {
++                entry_rva: 0x1da9d0,
++                rdata_size: 0xc1f6f2,
++                stub_rva: 0x3ac3000,
++            },
++        );
++        assert_eq!(new[1], "41 F6 C5 01 74 5C");
++        assert_eq!(new[2], "48 89 5C");
++        assert_eq!(new[4], "E8 4A 3C 00 00 44 0F");
++    }
++}
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+new file mode 100644
+index 0000000..038aae3
+--- /dev/null
++++ b/tests/common/mod.rs
+@@ -0,0 +1,213 @@
++//! Shared synthetic-client fixtures for CLI integration tests.
++//!
++//! Fixtures contain no client code and must never be launched. They mirror
++//! the structural layout the retail recipes expect: `.text` at RVA 0x1000,
++//! `.rdata` at the page-aligned end of `.text`, data slots with the original
++//! Blizzard anchors, and a VS_VERSIONINFO resource.
++
++#![allow(dead_code)]
++
++use std::path::{Path, PathBuf};
++
++pub const TEXT_SIZE: usize = 0x3000;
++pub const RDATA_SIZE: usize = 0x2000;
++pub const ENTRY_RVA: usize = 0x1800;
++pub const RESOLVER_RVA: usize = 0x1100;
++pub const GATE_RVA: usize = 0x1500;
++pub const HELPER_RVA: usize = 0x1900;
++pub const RESULT_BL_RVA: usize = 0x3500;
++pub const RESULT_EDI_RVA: usize = 0x2C00;
++pub const ED25519_RVA: usize = 0x4100;
++pub const PORTAL_RVA: usize = 0x4200;
++pub const URL0_RVA: usize = 0x4300;
++pub const URL1_RVA: usize = 0x4400;
++
++fn resource_record(key: &str, value: &[u8], text: bool, child: &[u8]) -> Vec<u8> {
++    let mut record = vec![0; 6];
++    for unit in key.encode_utf16().chain(Some(0)) {
++        record.extend_from_slice(&unit.to_le_bytes());
++    }
++    record.resize(record.len().next_multiple_of(4), 0);
++    record.extend_from_slice(value);
++    record.resize(record.len().next_multiple_of(4), 0);
++    record.extend_from_slice(child);
++    let len = record.len() as u16;
++    record[..2].copy_from_slice(&len.to_le_bytes());
++    let value_len = if text { value.len() / 2 } else { value.len() } as u16;
++    record[2..4].copy_from_slice(&value_len.to_le_bytes());
++    record[4..6].copy_from_slice(&u16::from(text).to_le_bytes());
++    record
++}
++
++fn version_resource(version: &str) -> Vec<u8> {
++    let value: Vec<_> = version
++        .encode_utf16()
++        .chain(Some(0))
++        .flat_map(u16::to_le_bytes)
++        .collect();
++    let value = resource_record("FileVersion", &value, true, &[]);
++    let table = resource_record("040904b0", &[], true, &value);
++    let strings = resource_record("StringFileInfo", &[], true, &table);
++    let mut fixed = vec![0; 52];
++    fixed[..4].copy_from_slice(&0xfeef04bdu32.to_le_bytes());
++    fixed[4..8].copy_from_slice(&0x10000u32.to_le_bytes());
++    let info = resource_record("VS_VERSION_INFO", &fixed, false, &strings);
++    let raw_size = (0x60 + info.len()).next_multiple_of(0x200);
++    let mut resource = vec![0u8; raw_size];
++    for (offset, id, child) in [
++        (0, 16u32, 0x80000018u32),
++        (0x18, 1, 0x80000030),
++        (0x30, 1033, 0x48),
++    ] {
++        resource[offset + 14..offset + 16].copy_from_slice(&1u16.to_le_bytes());
++        resource[offset + 16..offset + 20].copy_from_slice(&id.to_le_bytes());
++        resource[offset + 20..offset + 24].copy_from_slice(&child.to_le_bytes());
++    }
++    resource[0x48..0x4c].copy_from_slice(&(0x7060u32).to_le_bytes());
++    resource[0x4c..0x50].copy_from_slice(&(info.len() as u32).to_le_bytes());
++    resource[0x60..0x60 + info.len()].copy_from_slice(&info);
++    resource
++}
++
++/// Write a synthetic retail client (`Wow.exe` + `Wow_loader.dll`) into `dir`.
++/// `url0_full` selects the 53-byte+NUL first URL template (68887/69587 style)
++/// versus the truncated 48-byte slot without NUL (70961 style).
++pub fn synthetic_retail_client(dir: &Path, version: &str, url0_full: bool) -> PathBuf {
++    let resource = version_resource(version);
++    let rsrc_raw = resource.len();
++    let mut bytes = vec![0u8; 0x6400 + rsrc_raw];
++    bytes[..2].copy_from_slice(b"MZ");
++    bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
++    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
++    bytes[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
++    bytes[0x86..0x88].copy_from_slice(&4u16.to_le_bytes());
++    bytes[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
++    let optional = &mut bytes[0x98..0x188];
++    optional[..2].copy_from_slice(&0x20bu16.to_le_bytes());
++    optional[16..20].copy_from_slice(&(ENTRY_RVA as u32).to_le_bytes());
++    optional[24..32].copy_from_slice(&0x140000000u64.to_le_bytes());
++    optional[32..36].copy_from_slice(&0x1000u32.to_le_bytes());
++    optional[36..40].copy_from_slice(&0x200u32.to_le_bytes());
++    optional[56..60]
++        .copy_from_slice(&((0x7000 + rsrc_raw).next_multiple_of(0x1000) as u32).to_le_bytes());
++    optional[60..64].copy_from_slice(&0x400u32.to_le_bytes());
++    optional[108..112].copy_from_slice(&16u32.to_le_bytes());
++    optional[128..132].copy_from_slice(&0x7000u32.to_le_bytes());
++    optional[132..136].copy_from_slice(&(rsrc_raw as u32).to_le_bytes());
++    // Section headers: .text, .rdata, .data, .rsrc.
++    for (index, (name, vsize, va, rsize, rptr, flags)) in [
++        (
++            b".text\0\0\0",
++            TEXT_SIZE,
++            0x1000u32,
++            TEXT_SIZE,
++            0x400u32,
++            0x60000020u32,
++        ),
++        (
++            b".rdata\0\0",
++            RDATA_SIZE,
++            0x4000,
++            RDATA_SIZE,
++            0x3400,
++            0x40000040,
++        ),
++        (
++            b".data\0\0\0",
++            0x1000usize,
++            0x6000,
++            0x1000usize,
++            0x5400,
++            0xC0000040,
++        ),
++        (
++            b".rsrc\0\0\0",
++            rsrc_raw,
++            0x7000,
++            rsrc_raw,
++            0x6400,
++            0x40000040,
++        ),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let at = 0x188 + index * 40;
++        let section = &mut bytes[at..at + 40];
++        section[..8].copy_from_slice(name);
++        section[8..12].copy_from_slice(&(vsize as u32).to_le_bytes());
++        section[12..16].copy_from_slice(&va.to_le_bytes());
++        section[16..20].copy_from_slice(&(rsize as u32).to_le_bytes());
++        section[20..24].copy_from_slice(&rptr.to_le_bytes());
++        section[36..40].copy_from_slice(&flags.to_le_bytes());
++    }
++    // On-disk .text is Arxan-encrypted junk; the decrypted dump is separate.
++    for byte in &mut bytes[0x400..0x400 + TEXT_SIZE] {
++        *byte = 0xCC;
++    }
++    // .rdata data slots with the original Blizzard anchors.
++    let rdata = 0x3400usize;
++    bytes[rdata + 0x100..rdata + 0x108]
++        .copy_from_slice(&[0x15, 0xd6, 0x18, 0xbd, 0x7d, 0xb5, 0x77, 0xbd]);
++    for (byte, index) in bytes[rdata + 0x108..rdata + 0x120].iter_mut().zip(0..) {
++        *byte = index;
++    }
++    bytes[rdata + 0x200..rdata + 0x200 + 19].copy_from_slice(b".actual.battle.net\0");
++    let url0 = "https://cn.version.battlenet.com.cn/v2/products/%s/%s";
++    if url0_full {
++        bytes[rdata + 0x300..rdata + 0x300 + url0.len()].copy_from_slice(url0.as_bytes());
++        bytes[rdata + 0x300 + url0.len()] = 0;
++    } else {
++        bytes[rdata + 0x300..rdata + 0x300 + 48].copy_from_slice(&url0.as_bytes()[..48]);
++        bytes[rdata + 0x300 + 48..rdata + 0x300 + 52].copy_from_slice(b"NEXT");
++    }
++    let url1 = "https://%s.version.battle.net/v2/products/%s/%s";
++    bytes[rdata + 0x400..rdata + 0x400 + url1.len()].copy_from_slice(url1.as_bytes());
++    bytes[rdata + 0x400 + url1.len()] = 0;
++    // .data holds unrelated bytes.
++    for byte in &mut bytes[0x5400..0x6400] {
++        *byte = 0x55;
++    }
++    bytes[0x6400..0x6400 + rsrc_raw].copy_from_slice(&resource);
++    let path = dir.join("Wow.exe");
++    std::fs::write(&path, &bytes).unwrap();
++    std::fs::write(dir.join("Wow_loader.dll"), b"synthetic loader bytes").unwrap();
++    assert_eq!(
++        wow_patcher::platform::extract_version(&path)
++            .unwrap()
++            .to_string(),
++        version
++    );
++    path
++}
++
++/// Decrypted `.text` dump with all five code sites planted once.
++pub fn synthetic_text_dump() -> Vec<u8> {
++    let mut dump = vec![0x90u8; TEXT_SIZE];
++    let pattern =
++        wow_patcher::retail_recipe::parse_signature(wow_patcher::retail_recipe::RESOLVER_LONG)
++            .unwrap();
++    let mut resolver = vec![0x11u8; pattern.len()];
++    for (byte, want) in resolver.iter_mut().zip(&pattern) {
++        if let Some(want) = want {
++            *byte = *want;
++        }
++    }
++    let at = RESOLVER_RVA - 0x1000;
++    dump[at..at + resolver.len()].copy_from_slice(&resolver);
++    let cmp = [0x81, 0xFA, 0xDA, 0xE2, 0x75, 0x00];
++    dump[at + 0x40..at + 0x40 + cmp.len()].copy_from_slice(&cmp);
++    let gate = hex::decode("41F6C501745C85ED7416488B0D3C7101018BD5E8").unwrap();
++    let at = GATE_RVA - 0x1000;
++    dump[at..at + gate.len()].copy_from_slice(&gate);
++    let helper = hex::decode("48895C2418574883EC4080795D00488BF9").unwrap();
++    let at = HELPER_RVA - 0x1000;
++    dump[at..at + helper.len()].copy_from_slice(&helper);
++    let bl = hex::decode("32DBEB02B301488BCEFF158B4DF800").unwrap();
++    let at = RESULT_BL_RVA - 0x1000;
++    dump[at..at + bl.len()].copy_from_slice(&bl);
++    let edi = hex::decode("E84A3C0000440FB6F084C00F85E5020000").unwrap();
++    let at = RESULT_EDI_RVA - 0x1000;
++    dump[at..at + edi.len()].copy_from_slice(&edi);
++    dump
++}
+diff --git a/tests/derive_recipe_cli.rs b/tests/derive_recipe_cli.rs
+new file mode 100644
+index 0000000..488cfee
+--- /dev/null
++++ b/tests/derive_recipe_cli.rs
+@@ -0,0 +1,384 @@
++#![cfg(feature = "cli")]
++
++mod common;
++
++use common::*;
++use std::process::{Command, Output};
++use tempfile::TempDir;
++use wow_patcher::retail_recipe::{RecipeSpec, Sweep, derive::DeriveOptions};
++
++fn cli(args: &[&str]) -> Output {
++    Command::new(env!("CARGO_BIN_EXE_wow-patcher"))
++        .env_remove("WOW_BGS_PORTAL_DOMAIN")
++        .args(args)
++        .output()
++        .unwrap()
++}
++
++fn fixture(dir: &TempDir, url0_full: bool) -> (std::path::PathBuf, std::path::PathBuf) {
++    let exe = synthetic_retail_client(dir.path(), "12.1.7.71423", url0_full);
++    let dump = dir.path().join("text.bin");
++    std::fs::write(&dump, synthetic_text_dump()).unwrap();
++    (exe, dump)
++}
++
++fn library_derive(exe: &std::path::Path, dump: &std::path::Path) -> RecipeSpec {
++    wow_patcher::retail_recipe::derive::derive(&DeriveOptions {
++        executable: exe.to_path_buf(),
++        text_dump: dump.to_path_buf(),
++        loader: None,
++        overrides: Default::default(),
++    })
++    .unwrap()
++}
++
++#[test]
++fn derive_recovers_every_site_and_slot_from_a_synthetic_client() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let spec = library_derive(&exe, &dump);
++    assert_eq!(spec.version.to_string(), "12.1.7.71423");
++    assert_eq!(spec.text_size, TEXT_SIZE);
++    assert_eq!(
++        spec.sites,
++        [
++            RESOLVER_RVA,
++            GATE_RVA,
++            HELPER_RVA,
++            RESULT_BL_RVA,
++            RESULT_EDI_RVA
++        ]
++    );
++    assert_eq!(spec.ed25519, ED25519_RVA);
++    assert_eq!(spec.portal, PORTAL_RVA);
++    assert_eq!(spec.urls[0].rva, URL0_RVA);
++    assert_eq!((spec.urls[0].anchor_len, spec.urls[0].capacity), (53, 54));
++    assert_eq!(spec.urls[1].rva, URL1_RVA);
++    assert_eq!((spec.urls[1].anchor_len, spec.urls[1].capacity), (47, 48));
++    assert_eq!(
++        spec.sweep,
++        Sweep::EntryHold {
++            entry_rva: ENTRY_RVA,
++            rdata_size: RDATA_SIZE,
++            stub_rva: 0x4000,
++        }
++    );
++    assert_eq!(
++        spec.image_hash,
++        wow_patcher::retail_recipe::sha256_hex(&std::fs::read(&exe).unwrap())
++    );
++    assert_eq!(
++        spec.loader_hash,
++        wow_patcher::retail_recipe::sha256_hex(b"synthetic loader bytes")
++    );
++    // Derived signatures are the concrete decrypted bytes, not wildcards.
++    assert!(!spec.signatures.iter().any(|s| s.contains("??")));
++    assert!(spec.signatures[0].starts_with("48 89 5C 24 08 57 48 83 EC 20 48 8B F9"));
++    spec.validate().unwrap();
++}
++
++#[test]
++fn cli_derive_writes_a_recipe_that_round_trips() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let out = dir.path().join("recipe.txt");
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++        "--recipe-output",
++        out.to_str().unwrap(),
++    ]);
++    assert!(result.status.success(), "{result:?}");
++    let stdout = String::from_utf8(result.stdout).unwrap();
++    assert!(stdout.contains("Derived retail recipe for 12.1.7.71423"));
++    assert!(stdout.contains("UNVERIFIED"));
++    let parsed = RecipeSpec::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
++    assert_eq!(parsed, library_derive(&exe, &dump));
++}
++
++#[test]
++fn cli_derive_defaults_to_stdout_recipe_and_stderr_report() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++    ]);
++    assert!(result.status.success());
++    let stdout = String::from_utf8(result.stdout).unwrap();
++    let stderr = String::from_utf8(result.stderr).unwrap();
++    assert!(stdout.contains("format = 1"));
++    assert!(stderr.contains("UNVERIFIED"));
++    assert_eq!(
++        RecipeSpec::parse(&stdout).unwrap(),
++        library_derive(&exe, &dump)
++    );
++}
++
++#[test]
++fn derive_measures_the_truncated_70961_style_url_slot() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, false);
++    let spec = library_derive(&exe, &dump);
++    assert_eq!((spec.urls[0].anchor_len, spec.urls[0].capacity), (48, 48));
++}
++
++#[test]
++fn derive_rejects_a_truncated_text_dump() {
++    let dir = TempDir::new().unwrap();
++    let (exe, _) = fixture(&dir, true);
++    let dump = dir.path().join("short.bin");
++    std::fs::write(&dump, vec![0x90u8; 0x100]).unwrap();
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("dump the full section"));
++}
++
++#[test]
++fn ambiguous_sites_fail_closed_and_overrides_still_check_signatures() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump_path) = fixture(&dir, true);
++    let mut dump = synthetic_text_dump();
++    // Duplicate the gate site elsewhere in .text.
++    let gate = hex::decode("41F6C501745C85ED7416488B0D3C7101018BD5E8").unwrap();
++    dump[0x2100..0x2100 + gate.len()].copy_from_slice(&gate);
++    std::fs::write(&dump_path, &dump).unwrap();
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump_path.to_str().unwrap(),
++    ]);
++    assert!(!result.status.success());
++    let stderr = String::from_utf8_lossy(&result.stderr);
++    assert!(stderr.contains("--set gate"), "{stderr}");
++    // The correct override succeeds.
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump_path.to_str().unwrap(),
++        "--set",
++        "gate=0x1500",
++    ]);
++    assert!(result.status.success(), "{result:?}");
++    // A wrong override is refused even though the operator chose it.
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump_path.to_str().unwrap(),
++        "--set",
++        "gate=0x1600",
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("refusing"));
++}
++
++#[test]
++fn missing_data_anchors_fail_closed() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let mut bytes = std::fs::read(&exe).unwrap();
++    // Wipe the portal string from .rdata (file offset 0x3400 + 0x200).
++    for byte in &mut bytes[0x3600..0x3600 + 19] {
++        *byte = 0;
++    }
++    std::fs::write(&exe, &bytes).unwrap();
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("portal"));
++}
++
++#[test]
++fn classic_versions_are_rejected_by_derive() {
++    let dir = TempDir::new().unwrap();
++    let exe = synthetic_retail_client(dir.path(), "3.4.4.60000", true);
++    let dump = dir.path().join("text.bin");
++    std::fs::write(&dump, synthetic_text_dump()).unwrap();
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("not a retail 12.x+ build"));
++}
++
++#[test]
++fn bad_set_entries_are_rejected() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    for (entry, expected) in [
++        ("gate", "expected 'name=0xRVA'"),
++        ("bogus=0x1000", "unknown --set key"),
++        ("gate=zzz", "not a valid"),
++    ] {
++        let result = cli(&[
++            "derive-recipe",
++            "-l",
++            exe.to_str().unwrap(),
++            "--text-dump",
++            dump.to_str().unwrap(),
++            "--set",
++            entry,
++        ]);
++        assert!(!result.status.success(), "{entry}");
++        assert!(
++            String::from_utf8_lossy(&result.stderr).contains(expected),
++            "{entry}: {}",
++            String::from_utf8_lossy(&result.stderr)
++        );
++    }
++}
++
++#[test]
++fn launch_without_a_recipe_points_newer_builds_at_derive_recipe() {
++    let dir = TempDir::new().unwrap();
++    let (exe, _) = fixture(&dir, true);
++    let result = cli(&["launch", "-l", exe.to_str().unwrap(), "--dry-run", "-v"]);
++    assert!(!result.status.success());
++    let stderr = String::from_utf8_lossy(&result.stderr);
++    assert!(stderr.contains("No verified retail recipe"), "{stderr}");
++    assert!(stderr.contains("derive-recipe"), "{stderr}");
++    assert!(stderr.contains("--recipe-file"), "{stderr}");
++}
++
++/// End-to-end derived-recipe dry run on the Windows target (native or Wine).
++/// The synthetic client's identity hashes match its own derived recipe, so
++/// every input check in the retail prepare() path must pass without starting
++/// a process.
++#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
++#[test]
++fn derived_recipe_passes_the_full_dry_run_validation() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let recipe = dir.path().join("recipe.txt");
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++        "--recipe-output",
++        recipe.to_str().unwrap(),
++    ]);
++    assert!(result.status.success(), "{result:?}");
++    std::fs::create_dir(dir.path().join("WTF")).unwrap();
++    std::fs::write(
++        dir.path().join("WTF/Config.wtf"),
++        b"SET portal \"localhost\"\n",
++    )
++    .unwrap();
++    let cert = dir.path().join("public.pem");
++    std::fs::write(
++        &cert,
++        b"-----BEGIN CERTIFICATE-----\nplaceholder\n-----END CERTIFICATE-----",
++    )
++    .unwrap();
++    let result = cli(&[
++        "launch",
++        "-l",
++        exe.to_str().unwrap(),
++        "--server-cert",
++        cert.to_str().unwrap(),
++        "--recipe-file",
++        recipe.to_str().unwrap(),
++        "--portal-suffix",
++        "",
++        "--version-url",
++        "http://localhost/v2/products/%s/%s",
++        "--dry-run",
++        "-v",
++    ]);
++    let stdout = String::from_utf8_lossy(&result.stdout);
++    let stderr = String::from_utf8_lossy(&result.stderr);
++    assert!(
++        result.status.success(),
++        "stdout:\n{stdout}\nstderr:\n{stderr}"
++    );
++    assert!(stdout.contains("WARNING: using a derived recipe"));
++    assert!(stdout.contains("Retail runtime recipe: 12.1.7.71423"));
++    assert!(stdout.contains("Dry run: input checks passed"));
++    assert!(!stdout.contains("Created client PID"));
++}
++
++#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
++#[test]
++fn derived_recipe_cannot_launch_a_modified_executable() {
++    let dir = TempDir::new().unwrap();
++    let (exe, dump) = fixture(&dir, true);
++    let recipe = dir.path().join("recipe.txt");
++    let result = cli(&[
++        "derive-recipe",
++        "-l",
++        exe.to_str().unwrap(),
++        "--text-dump",
++        dump.to_str().unwrap(),
++        "--recipe-output",
++        recipe.to_str().unwrap(),
++    ]);
++    assert!(result.status.success());
++    std::fs::create_dir(dir.path().join("WTF")).unwrap();
++    std::fs::write(dir.path().join("WTF/Config.wtf"), b"").unwrap();
++    let cert = dir.path().join("public.pem");
++    std::fs::write(
++        &cert,
++        b"-----BEGIN CERTIFICATE-----\nplaceholder\n-----END CERTIFICATE-----",
++    )
++    .unwrap();
++    // Tamper with the executable after derivation.
++    let mut bytes = std::fs::read(&exe).unwrap();
++    bytes[0x500] ^= 0xFF;
++    std::fs::write(&exe, bytes).unwrap();
++    let result = cli(&[
++        "launch",
++        "-l",
++        exe.to_str().unwrap(),
++        "--server-cert",
++        cert.to_str().unwrap(),
++        "--recipe-file",
++        recipe.to_str().unwrap(),
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("Unverified executable: SHA-256"));
++    assert!(!String::from_utf8_lossy(&result.stdout).contains("Created client PID"));
++}
++
++#[test]
++fn legacy_launches_reject_recipe_files() {
++    let dir = TempDir::new().unwrap();
++    let exe = synthetic_retail_client(dir.path(), "1.13.2.31650", true);
++    let result = cli(&[
++        "launch",
++        "-l",
++        exe.to_str().unwrap(),
++        "--recipe-file",
++        "unused.txt",
++    ]);
++    assert!(!result.status.success());
++    assert!(String::from_utf8_lossy(&result.stderr).contains("require the retail strategy"));
++}
+-- 
+2.39.5
+
