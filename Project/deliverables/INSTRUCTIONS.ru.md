@@ -73,7 +73,7 @@ RVA пяти участков кода и их сигнатуры **после �
 клиента WoW. Деривированный рецепт считается «unverified», пока живой запуск
 не пройдёт — это осознанное свойство дизайна, а не недоработка.
 
-## Как получить поддержку 71423 на вашей машине (Windows x64 или Linux+Wine)
+## Как получить поддержку 71586 на вашей машине (Windows x64 или Linux+Wine)
 
 Нужны: установленный клиент 12.1.7.71423 (`_retail_\Wow.exe` +
 `Wow_loader.dll`), публичный PEM-сертификат вашего сервера, настроенный
@@ -86,16 +86,16 @@ wow-patcher.exe dump-text -l "C:\Games\World of Warcraft\_retail_\Wow.exe" -o te
 
 # 2. Деривация рецепта (можно делать и на Linux/macOS — команда кроссплатформенная).
 wow-patcher.exe derive-recipe -l "C:\Games\World of Warcraft\_retail_\Wow.exe" ^
-  --text-dump text.bin --recipe-output recipe-71423.txt
+  --text-dump text.bin --recipe-output recipe-71586.txt
 
 # 3. Сухая проверка: версия, хеши, layout, якоря — без запуска процесса.
 wow-patcher.exe launch -l "C:\Games\World of Warcraft\_retail_\Wow.exe" ^
-  --server-cert C:\certs\server.pem --recipe-file recipe-71423.txt ^
+  --server-cert C:\certs\server.pem --recipe-file recipe-71586.txt ^
   --portal-suffix "" --dry-run -v
 
 # 4. Живой запуск.
 wow-patcher.exe launch -l "C:\Games\World of Warcraft\_retail_\Wow.exe" ^
-  --server-cert C:\certs\server.pem --recipe-file recipe-71423.txt ^
+  --server-cert C:\certs\server.pem --recipe-file recipe-71586.txt ^
   --portal-suffix "" -v
 ```
 
